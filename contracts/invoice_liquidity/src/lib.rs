@@ -1263,6 +1263,21 @@ pub fn remove_token(env: Env, token: Address) -> Result<(), ContractError> {
         token_safety::pending_payout(&env, &recipient, &token)
     }
 
+    /// Issue #1364: why `(recipient, token)`'s pending payout (if any) is
+    /// owed, broken down by reason. Sums to `get_pending_payout(recipient,
+    /// token)` exactly; `get_pending_payout`/`claim_pending_payout` are
+    /// unchanged by this view. An empty `Vec` means nothing is pending for
+    /// this pair. Bounded (at most 5 reasons exist); never mutates storage.
+    ///
+    /// Access: Anyone
+    pub fn get_pending_refund_breakdown(
+        env: Env,
+        recipient: Address,
+        token: Address,
+    ) -> Vec<(token_safety::PayoutReason, i128)> {
+        token_safety::pending_payout_breakdown(&env, &recipient, &token)
+    }
+
     /// Issue #1072: withdraw an escrowed payout once `recipient`'s trustline
     /// is authorized again.
     ///
@@ -3413,6 +3428,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                         &funder_addr,
                         refund,
                         invoice_id,
+                        token_safety::PayoutReason::CancellationRefund,
                     )?;
                 }
             }
@@ -3608,7 +3624,14 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
             // instead of trapping mid-settlement.
             let admin: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
             // Issue #1072: a frozen fee recipient must not block settlement.
-            token_safety::pay_or_escrow(&env, &invoice.token, &admin, protocol_fee, invoice_id)?;
+            token_safety::pay_or_escrow(
+                &env,
+                &invoice.token,
+                &admin,
+                protocol_fee,
+                invoice_id,
+                token_safety::PayoutReason::SettlementFeePayout,
+            )?;
         }
 
         let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
@@ -3663,6 +3686,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                 &funder_addr,
                 funder_share,
                 invoice_id,
+                token_safety::PayoutReason::SettlementPayout,
             )?;
         }
 
@@ -3822,7 +3846,14 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                 .unwrap_or(0)
                 / 10_000;
             let refund = fund_amt.saturating_sub(fund_discount);
-            token_safety::pay_or_escrow(&env, &invoice.token, &funder_addr, refund, invoice_id)?;
+            token_safety::pay_or_escrow(
+                &env,
+                &invoice.token,
+                &funder_addr,
+                refund,
+                invoice_id,
+                token_safety::PayoutReason::DefaultRefund,
+            )?;
             total_refunded = total_refunded.saturating_add(refund);
         }
 
@@ -4197,6 +4228,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                             &funder_addr,
                             refund,
                             invoice_id,
+                            token_safety::PayoutReason::DisputeRefund,
                         )?;
                     }
                 }
@@ -4210,6 +4242,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                         &invoice.payer,
                         refund_amount,
                         invoice_id,
+                        token_safety::PayoutReason::DisputeRefund,
                     )?;
 
                     env.events().publish(
@@ -5034,3 +5067,5 @@ mod tests_custody_accounting;
 mod tests_authority_matrix;
 // Issue #1362: funding allocation summary regression suite
 mod tests_funding_allocation;
+// Issue #1364: pending refund liability breakdown regression suite
+mod tests_pending_refund_breakdown;
