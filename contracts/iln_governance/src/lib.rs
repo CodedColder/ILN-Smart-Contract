@@ -11,6 +11,57 @@
 //! Issue #982 — every proposal persists the timelock policy version it was
 //!             created and queued under; policy drift can only lengthen its delay.
 
+const MAX_PATH_HOPS: u32 = 32; // hard ceiling, whatever the config says
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PathStatus {
+    Terminal,    // reached an address that delegates to nobody
+    Cycle,       // last entry in `visited` is the repeated address
+    MissingEdge, // the starting address has no delegation
+    DepthLimit,  // more edges exist beyond the configured depth
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegationPath {
+    pub visited: Vec<Address>,
+    pub status: PathStatus,
+}
+
+pub fn get_delegation_path(env: Env, delegator: Address) -> DelegationPath {
+    // Use the same value your internal traversal uses
+    let max = Self::max_delegation_depth(&env).min(MAX_PATH_HOPS);
+    let mut visited = Vec::new(&env);
+    visited.push_back(delegator.clone());
+    let mut current = delegator;
+    let mut hops = 0u32;
+
+    let status = loop {
+        // Use your actual forward-delegation key and storage type
+        let next: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&StorageKey::Delegate(current.clone()));
+
+        let Some(next) = next else {
+            break if hops == 0 { PathStatus::MissingEdge } else { PathStatus::Terminal };
+        };
+        if visited.contains(&next) {
+            visited.push_back(next);
+            break PathStatus::Cycle;
+        }
+        if hops == max {
+            break PathStatus::DepthLimit;
+        }
+        visited.push_back(next.clone());
+        current = next;
+        hops += 1;
+    };
+
+    DelegationPath { visited, status }
+}
+
 #![no_std]
 
 #[cfg(test)]
