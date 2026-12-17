@@ -5101,3 +5101,5 @@ mod tests_funding_allocation;
 mod tests_pending_refund_breakdown;
 // Issues #1365/#1366: verified-price provenance and per-source health
 mod tests_oracle_price_diagnostics;
+// Issue #1378: evidence commitment retention regression suite
+mod tests_evidence_commitment_retention;
