@@ -3185,6 +3185,62 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // get_funding_allocation (read-only view)
+    // ------------------------------------------------------------
+    /// Issue #1362: combines the invoice's own funding totals with its
+    /// recorded funder contributions (`InvoiceFunders`) so a caller doesn't
+    /// have to separately query funders and reconcile them against
+    /// `amount_funded`/`amount` by hand. Never mutates funding or invoice
+    /// state.
+    ///
+    /// # Errors
+    /// * `InvoiceNotFound` — no such invoice.
+    ///
+    /// Access: Anyone
+    pub fn get_funding_allocation(
+        env: Env,
+        invoice_id: u64,
+    ) -> Result<invoice::FundingAllocationSummary, ContractError> {
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+        let funders = get_invoice_funders(&env, invoice_id);
+
+        // Issue #1362: the contract's canonical lead-LP tie rule — see
+        // `nft.rs`'s `sync_nft_state`, which this mirrors exactly (strictly
+        // greatest contribution wins; `>` not `>=`, so a later equal amount
+        // never displaces an earlier funder).
+        let lead_lp = if funders.is_empty() {
+            None
+        } else {
+            let mut lead = funders.get(0).unwrap().0;
+            let mut max_amt = funders.get(0).unwrap().1;
+            for i in 1..funders.len() {
+                let (addr, amt) = funders.get(i).unwrap();
+                if amt > max_amt {
+                    max_amt = amt;
+                    lead = addr;
+                }
+            }
+            Some(lead)
+        };
+
+        let truncated = funders.len() > invoice::MAX_FUNDING_ALLOCATION_ENTRIES;
+        let visible_count = funders.len().min(invoice::MAX_FUNDING_ALLOCATION_ENTRIES);
+        let mut contributions = Vec::new(&env);
+        for i in 0..visible_count {
+            contributions.push_back(funders.get(i).unwrap());
+        }
+
+        Ok(invoice::FundingAllocationSummary {
+            invoice_id,
+            total_funded: invoice.amount_funded,
+            remaining_to_fund: invoice.amount.saturating_sub(invoice.amount_funded),
+            contributions,
+            lead_lp,
+            truncated,
+        })
+    }
+
+    // ------------------------------------------------------------
     // transfer_invoice
     // ------------------------------------------------------------
     /// Access: Submitter only
@@ -4976,3 +5032,5 @@ mod tests_tie_breaking;
 mod tests_custody_accounting;
 // Issue #1161: privileged-control (authority matrix) regression suite
 mod tests_authority_matrix;
+// Issue #1362: funding allocation summary regression suite
+mod tests_funding_allocation;
