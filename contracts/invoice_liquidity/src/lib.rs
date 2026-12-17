@@ -5105,3 +5105,5 @@ mod tests_oracle_price_diagnostics;
 mod tests_evidence_commitment_retention;
 // Issue #1377: conversion token-native amount regression suite
 mod tests_conversion_token_native_amounts;
+// Issue #1376: terminal-transition event-to-state regression suite
+mod tests_terminal_event_state_matrix;
