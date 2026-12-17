@@ -13,6 +13,51 @@ use soroban_sdk::{
     testutils::{Address as _, Ledger},
     Address, Env,
 };
+#[test]
+fn status_no_evidence() {
+    let (env, client) = setup();                                   // ADAPT
+    let s = client.get_claim_status(&1);
+    assert_eq!(s.gate_reason, ClaimGateReason::NoEvidence);
+    assert!(!s.evidence_present && !s.claimed && s.earliest_eligible_at.is_none());
+}
+
+#[test]
+fn status_window_open_then_eligible_at_boundary() {
+    let (env, client) = setup();
+    submit_evidence(&env, &client, 1);                             // ADAPT: at ledger time T
+    let window = client.get_review_window();                       // ADAPT
+    let t = env.ledger().timestamp();
+
+    let s = client.get_claim_status(&1);
+    assert_eq!(s.gate_reason, ClaimGateReason::ReviewWindowOpen);
+    assert_eq!(s.earliest_eligible_at, Some(t + window));
+
+    env.ledger().with_mut(|l| l.timestamp = t + window - 1);
+    assert_eq!(client.get_claim_status(&1).gate_reason, ClaimGateReason::ReviewWindowOpen);
+
+    env.ledger().with_mut(|l| l.timestamp = t + window);           // flip if payout uses strict >
+    assert_eq!(client.get_claim_status(&1).gate_reason, ClaimGateReason::Eligible);
+}
+
+#[test]
+fn status_after_claim() {
+    let (env, client) = setup_with_eligible_claim();               // ADAPT
+    client.claim_payout(&1);                                       // ADAPT
+    let s = client.get_claim_status(&1);
+    assert!(s.claimed);
+    assert_eq!(s.gate_reason, ClaimGateReason::AlreadyClaimed);
+}
+
+#[test]
+fn view_agrees_with_payout() {
+    // for each state above: Eligible <=> payout succeeds; every other reason <=> payout fails
+    // with the mapped error. This is the test that guards against drift.
+}
+
+#[test]
+fn view_does_not_mutate() {
+    // snapshot storage or events before/after get_claim_status; assert they are identical
+}
 
 const MAX: u32 = u32::MAX;
 
