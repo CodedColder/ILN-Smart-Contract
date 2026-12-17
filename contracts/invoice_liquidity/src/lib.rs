@@ -5103,3 +5103,5 @@ mod tests_pending_refund_breakdown;
 mod tests_oracle_price_diagnostics;
 // Issue #1378: evidence commitment retention regression suite
 mod tests_evidence_commitment_retention;
+// Issue #1377: conversion token-native amount regression suite
+mod tests_conversion_token_native_amounts;
