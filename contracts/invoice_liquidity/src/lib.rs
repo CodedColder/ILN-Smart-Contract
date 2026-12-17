@@ -962,6 +962,36 @@ pub fn set_max_oracle_age(env: Env, max_age_ledgers: u64) -> Result<(), Contract
         oracle_registry::get_verified_price(env, feed_type, token)
     }
 
+    /// Issue #1365: `get_verified_price`, plus provenance for the returned
+    /// price — selected source IDs, direct-vs-TWAP mode, observation
+    /// ledger/time, and the deviation rule applied (if any). See
+    /// `oracle_registry::VerifiedPriceProvenance`. Returns the exact same
+    /// price/errors as `get_verified_price` for the same inputs.
+    ///
+    /// Access: Anyone
+    pub fn get_verified_price_with_provenance(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+    ) -> Result<oracle_registry::VerifiedPriceProvenance, ContractError> {
+        oracle_registry::get_verified_price_with_provenance(env, feed_type, token)
+    }
+
+    /// Issue #1366: per-source diagnostic (reachable, stale, invalid, or
+    /// excluded) for every registered `Price` source for `feed_type` +
+    /// `token`, plus the median it would currently produce. Companion to
+    /// the aggregate quorum health from #1055 (`get_oracle_status`); see
+    /// `oracle_registry::OraclePriceSourceHealth`. Never errors.
+    ///
+    /// Access: Anyone
+    pub fn get_oracle_price_source_health(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+    ) -> oracle_registry::OraclePriceSourceHealth {
+        oracle_registry::get_oracle_price_source_health(env, feed_type, token)
+    }
+
     // ── Issues #815/#816/#817: TWAP accumulator + per-feed opt-in ──
 
     /// Whether `feed_type` routes `Price` reads through the TWAP windowed
@@ -5069,3 +5099,5 @@ mod tests_authority_matrix;
 mod tests_funding_allocation;
 // Issue #1364: pending refund liability breakdown regression suite
 mod tests_pending_refund_breakdown;
+// Issues #1365/#1366: verified-price provenance and per-source health
+mod tests_oracle_price_diagnostics;
