@@ -10,7 +10,8 @@
   "scripts": {
     "preinstall": "npx only-allow pnpm",
     "build": "turbo run build",
-    "test": "turbo run test",
+    "test": "pnpm test:deployment && turbo run test",
+    "test:deployment": "vitest run --root scripts deployment.test.ts && bash scripts/test-mainnet-dry-run.sh",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "test:coverage": "turbo run test:coverage",

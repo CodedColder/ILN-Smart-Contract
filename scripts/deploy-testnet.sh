@@ -3,6 +3,10 @@
 
 set -euo pipefail
 
+if [[ "${1:-}" == "--preflight" ]]; then
+  exec node "$(dirname "$0")/preflight.cjs"
+fi
+
 # Load .env if present (ignores comments and lines with invalid bash identifiers)
 if [[ -f .env ]]; then
   while IFS= read -r line; do
