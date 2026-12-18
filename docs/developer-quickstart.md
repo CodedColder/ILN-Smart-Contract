@@ -194,11 +194,18 @@ stellar contract invoke \
   -- initialize \
   --admin <ALICE_ADDRESS> \
   --usdc_token <USDC_SAC_ADDRESS> \
-  --xlm_sac   <XLM_SAC_ADDRESS>
+  --eurc_token <EURC_SAC_ADDRESS> \
+  --xlm_token  <XLM_SAC_ADDRESS>
 ```
 
-> XLM and USDC Stellar Asset Contract (SAC) addresses for testnet can be found
-> in the Stellar documentation or by querying the Horizon API.
+> XLM, USDC and EURC Stellar Asset Contract (SAC) addresses for testnet can be
+> found in the Stellar documentation or by querying the Horizon API.
+
+> **Authorization (Issue #1162):** `initialize` requires the supplied `admin`
+> to authorize the call, so `--admin` **must** be the identity that signs the
+> transaction (`--source alice`). A deployer/test key cannot authorize
+> initialization on behalf of a different administrator. See
+> [initialization-hardening.md](./initialization-hardening.md).
 
 ---
 
@@ -263,3 +270,6 @@ Re-add the network configuration (see step 7.1).
 - **Storage layout** — [`docs/storage-layout.md`](storage-layout.md)
 - **Threat model** — [`docs/threat-model.md`](threat-model.md)
 - **Contributing guide** — [`CONTRIBUTING.md`](../CONTRIBUTING.md)
+
+## SDK Examples
+Check out the runnable examples in the `sdk/examples/` directory for full invoice, governance, and insurance workflows.

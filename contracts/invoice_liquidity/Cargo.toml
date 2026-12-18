@@ -24,6 +24,9 @@ proptest = { workspace = true }
 rand = { workspace = true }
 serde_json = "1.0.149"
 soroban-sdk = { workspace = true, features = ["testutils"] }
+# `testutils` gates `InvocationResourceLimits` (used by
+# tests_resource_limit_failure.rs, Issue #1067) in soroban-env-host itself.
+soroban-env-host = { workspace = true, features = ["testutils"] }
 
 [[test]]
 name = "multi_token_test"
@@ -34,9 +37,30 @@ name = "governance_main_integration_test"
 path = "../tests/governance_main_integration_test.rs"
 
 [[test]]
+name = "governance_cross_contract_auth_test"
+path = "../tests/governance_cross_contract_auth_test.rs"
+
+[[test]]
 name = "oracle_integration_test"
 path = "../tests/oracle_integration_test.rs"
 
 [[test]]
 name = "full_protocol_lifecycle_test"
 path = "../tests/full_protocol_lifecycle_test.rs"
+
+# Issue #1159: cross-contract lifecycle / accounting invariants
+# (distribution + insurance rollback atomicity).
+[[test]]
+name = "cross_contract_invariants_test"
+path = "../tests/cross_contract_invariants_test.rs"
+
+# Issue #698: reentrancy audit across the funding, settlement and insurance
+# claim external-call sites. This file existed but was never registered, so
+# it never compiled or ran.
+[[test]]
+name = "audit_regression_test"
+path = "../tests/audit_regression_test.rs"
+
+[[test]]
+name = "authority_matrix_test"
+path = "../tests/authority_matrix_test.rs"

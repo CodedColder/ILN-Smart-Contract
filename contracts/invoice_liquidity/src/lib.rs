@@ -23,23 +23,27 @@ use access::{check_rate_limit, lock_reentrancy, unlock_reentrancy};
 pub mod constants;
 use constants::{
     ADMIN_CHANGE_COOLDOWN_LEDGERS, DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS,
-    QUEUE_DELAY_LEDGERS, UPGRADE_COOLDOWN_LEDGERS,
+    MAX_DISCOUNT_RATE, MAX_FEE_TIERS, MAX_PROTOCOL_FEE_BPS, QUEUE_DELAY_LEDGERS,
+    UPGRADE_COOLDOWN_LEDGERS,
 };
 pub mod oracle_interface;
 pub mod oracle_registry;
+pub mod token_safety;
 pub mod twap;
 use insurance_pool::InsurancePoolInterfaceClient;
 use oracle_registry::OracleFeedType;
-use twap_accumulator::{record_observation, get_twap, TWAPError};
+use twap_accumulator::{get_twap, record_observation, TWAPError};
 
 pub use crate::invoice::{
-    AppealRecord, Invoice, InvoiceParams, InvoiceStatus, LpFundRequest, ReferralCode,
-    ReputationProfile, ReputationScore, TopPayerEntry,
+    AppealRecord, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins, Invoice, InvoiceEvidenceView,
+    InvoiceParams, InvoiceStatus, LpFundRequest, ReferralCode, ReputationProfile, ReputationScore,
+    TopPayerEntry,
 };
 pub use crate::nft::InvoiceNftMetadata;
-pub use crate::storage::DataKey;
+pub use crate::storage::{DataKey, InitializationState};
 pub use config::{Config, ConfigError};
 pub use errors::ContractError;
+pub use events::RollbackRehearsalReport;
 use soroban_sdk::{
     contract, contractimpl, token::Client as TokenClient, vec, Address, BytesN, Env, IntoVal,
     Symbol, Vec,
@@ -49,30 +53,40 @@ use crate::storage::get_admin;
 use events::{
     AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
     ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
-    DistributionContractUpdated, FundQueueResolutionAttempted, FundQueueResolved, FundRequested,
+    DistributionContractUpdated, FundQueueRecovered, FundQueueResolutionAttempted, FundQueueResolved,
+    FundQueueTieBroken, FundRequested, RollbackRehearsalCompleted, TokenDecimalsCorrected,
     InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
     InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
     InvoiceTransferred, InvoiceUpdated, LPPositionTransferred, ParameterUpdated,
     PriceOracleUpdated, SignerRotationCancelled, SignerRotationFinalized,
     SignerRotationScheduled, TokenAdded, TokenRemoved,
 };
+use invoice::get_last_pause_timestamp;
 use invoice::{
     add_invoice_to_lp, add_invoice_to_submitter, add_volume, get_appeal, get_contract_stats,
-    get_dispute, get_fund_queue, get_fund_queue_opened_at, get_invoice_funders, get_lp_invoices,
+    get_dispute, get_evidence, get_evidence_commitment, get_fund_queue, get_fund_queue_opened_at,
+    get_invoice_funders, get_lp_invoices,
     get_lp_score, get_max_invoice_amount, get_min_payer_reputation, get_payer_score,
     get_pre_default_payer_score, get_queue_resolution, get_reputation, get_submitter_invoices,
     get_token_volume, get_token_volume_cap, increment_invoices_defaulted, increment_invoices_paid,
     increment_invoices_submitted, increment_total_funded, increment_total_invoices,
-    increment_total_paid, invoice_exists, is_paused, load_invoice, next_invoice_id,
-    remove_invoice_from_lp, remove_invoice_from_submitter, save_appeal, save_dispute,
+    increment_total_paid, invoice_exists, is_paused, next_invoice_id,
+    remove_evidence_commitment, remove_invoice_from_lp, remove_invoice_from_submitter, save_appeal,
+    save_dispute, save_evidence, save_evidence_commitment,
     save_fund_queue, save_invoice, save_invoice_funders, save_pre_default_payer_score,
     save_queue_resolution, set_lp_score, set_max_invoice_amount, set_min_payer_reputation,
     set_paused, set_payer_score, set_reputation, set_token_volume_cap, try_load_invoice,
-    try_set_fund_queue_opened_at, ContractStats, DisputeRecord, ProtocolStatus, StorageKey,
+    try_set_fund_queue_opened_at, clear_fund_queue_state, get_queue_resolved_at,
+    reopen_fund_queue, ContractStats, DisputeRecord, ProtocolStatus, StorageKey,
 };
-use invoice::get_last_pause_timestamp;
 // 30-day window in seconds for a payer to file an appeal after a default.
 const APPEAL_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// True when a 32-byte evidence commitment digest is all zeroes — i.e. it
+/// commits to nothing and must be rejected (Issue #1165).
+fn is_zero_digest(env: &Env, digest: &BytesN<32>) -> bool {
+    digest == &BytesN::from_array(env, &[0u8; 32])
+}
 
 // ----------------------------------------------------------------
 // CONSTANTS
@@ -120,7 +134,17 @@ impl InvoiceLiquidityContract {
     // ------------------------------------------------------------
     // initialize (multi-token aware)
     // ------------------------------------------------------------
-    /// Access: Anyone
+    /// Access: Deployer/Admin — the supplied `admin` must authorize the call.
+    ///
+    /// Issue #1162: deployment separates WASM install from initialization, so
+    /// an exposed-but-uninitialized instance could otherwise be claimed by an
+    /// arbitrary first caller, who would name itself admin and gain control
+    /// over fees, approved tokens, oracle settings, pause state, upgrades and
+    /// migrations. This entry point therefore (a) requires the intended admin
+    /// to authorize, (b) fails closed on *any* prior initialization signal via
+    /// `storage::is_initialized`, and (c) writes the authoritative
+    /// `Initialized` marker *before* touching any other state so a repeated or
+    /// competing call fails deterministically once setup starts.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -128,13 +152,31 @@ impl InvoiceLiquidityContract {
         eurc_token: Address,
         xlm_token: Address,
     ) -> Result<(), ContractError> {
-        if env
-            .storage()
-            .instance()
-            .has(&crate::storage::DataKey::InvoiceCount)
+        // `initialize` performs no authorization, so this guard is the only
+        // protection for the admin role. It must key off a value that
+        // `initialize` itself writes (`Admin`); `InvoiceCount` is never
+        // written by the contract, so checking it alone let anyone re-run
+        // `initialize` and replace the admin (Issue #1159, [AUTH-8]).
+        if env.storage().instance().has(&crate::storage::DataKey::Admin)
+            || env
+                .storage()
+                .instance()
+                .has(&crate::storage::DataKey::InvoiceCount)
         {
             return Err(ContractError::AlreadyInitialized);
         }
+
+        // The intended initializer must authorize the call. If the deployer
+        // and the administrator are different identities, the administrator
+        // signs this invocation — being able to deploy an instance is not the
+        // same as being allowed to initialize it.
+        admin.require_auth();
+
+        // Checks-effects-interactions: write the marker first so any
+        // duplicate or competing call fails before it can mutate state.
+        env.storage()
+            .instance()
+            .set(&crate::storage::DataKey::Initialized, &true);
 
         env.storage()
             .instance()
@@ -183,6 +225,14 @@ impl InvoiceLiquidityContract {
             &crate::storage::DataKey::TokenDecimals(usdc_token.clone()),
             &6_u32,
         );
+        // Issue #1070: every approved token must have registered decimals.
+        // EURC was previously approved without an entry and silently fell
+        // back to 6 at validation time; 6 is persisted here so behavior is
+        // unchanged but explicit.
+        env.storage().persistent().set(
+            &crate::storage::DataKey::TokenDecimals(eurc_token.clone()),
+            &6_u32,
+        );
 
         // approve native XLM SAC (7 decimals)
         env.storage().persistent().set(
@@ -203,6 +253,17 @@ impl InvoiceLiquidityContract {
             .persistent()
             .set(&crate::storage::DataKey::TokenList, &list);
 
+        // Issue #1166: post-condition. All authority and bootstrap-token state
+        // must be present *together*. If any write above is ever reordered or
+        // made fallible and leaves the instance inconsistent, this fails and —
+        // because a returned `Err` rolls the whole invocation back — an
+        // instance that carries partial authority or token state can never be
+        // committed. The event below is therefore only published on a fully
+        // consistent (and durably committed) initialization.
+        if !crate::storage::initialization_is_consistent(&env) {
+            return Err(ContractError::InitializationInconsistent);
+        }
+
         env.events().publish(
             (Symbol::new(&env, "initialized"), admin.clone()),
             ContractInitialized {
@@ -218,6 +279,20 @@ impl InvoiceLiquidityContract {
     }
 
     // ------------------------------------------------------------
+    // Initialization state view (Issue #1166)
+    // ------------------------------------------------------------
+    /// Access: Anyone
+    ///
+    /// Read-only snapshot of the initialization signals, so operators and
+    /// indexers can verify an instance is not left in a partial state. See
+    /// [`crate::storage::InitializationState`].
+    pub fn get_initialization_state(
+        env: Env,
+    ) -> crate::storage::InitializationState {
+        crate::storage::get_initialization_state(&env)
+    }
+
+    // ------------------------------------------------------------
     // Version view
     // ------------------------------------------------------------
     /// Access: Anyone
@@ -226,12 +301,49 @@ impl InvoiceLiquidityContract {
     }
 
     // ------------------------------------------------------------
-    /// Access: Admin only
-    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+/// `set_admin` contract entry point — rotate the contract administrator.
+///
+/// # Authorization (Issue #1183 audit)
+/// The incumbent administrator (stored at `DataKey::Admin`) must authorize the
+/// call: `require_admin` loads that address and invokes `require_auth` on it, so
+/// only the current admin can hand the role over. There is no separate
+/// authorization on `new_admin` — the incoming address is not required to sign.
+///
+/// # Rate limiting
+/// Guarded by `ADMIN_CHANGE_COOLDOWN_LEDGERS` (720 ledgers ≈ 1 h).
+/// The **first-ever** call is always allowed (no prior record). A call made
+/// before the cooldown elapses returns `RateLimited`. Because a rejected call
+/// returns an `Err`, Soroban rolls the whole invocation back — including the
+/// rate-limit write and the admin-action log entry — so a rejected attempt does
+/// **not** consume the cooldown and is not recorded as an executed action.
+///
+/// # Self / duplicate / "invalid" addresses
+/// Rotating to the *same* address (`new_admin == current`) is accepted: it is a
+/// state no-op that still emits `admin_changed` (old == new) and consumes the
+/// cooldown. Soroban `Address` values have no invalid/zero representation, so
+/// there is no address-format check to perform — every address value the caller
+/// supplies is structurally valid, and correctness of the handover is the
+/// operator's responsibility (`RR-1183-1`).
+///
+/// # Effects
+/// On success: records the action in the admin audit log, overwrites
+/// `DataKey::Admin`, and emits `admin_changed { old_admin, new_admin,
+/// timestamp }`.
+///
+/// # Errors
+/// * `Unauthorized` — caller is not the current admin, or the contract is not
+///   initialized.
+/// * `RateLimited` — a prior successful `set_admin` is still within its cooldown.
+///
+/// Access: current admin only
+pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "set_admin", ADMIN_CHANGE_COOLDOWN_LEDGERS)?;
         record_admin_action(&env, "set_admin");
-        let old_admin: Address = env.storage().instance().get(&StorageKey::Admin).unwrap();
+        // Issue #1167: read the outgoing admin through the checked helper so a
+        // missing Admin key returns `Unauthorized` rather than trapping the
+        // host. `require_admin` above already guarantees the key is present.
+        let old_admin: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
         env.storage().instance().set(&StorageKey::Admin, &new_admin);
         env.events().publish(
             (Symbol::new(&env, "admin_changed"),),
@@ -244,9 +356,22 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Access: Admin only
-    pub fn update_fee_rate(env: Env, rate: u32) -> Result<(), ContractError> {
+/// `update_fee_rate` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `rate` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn update_fee_rate(env: Env, rate: u32) -> Result<(), ContractError> {
         require_admin(&env)?;
+        validate_fee_rate(rate)?;
         check_rate_limit(&env, "update_fee_rate", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
         record_admin_action(&env, "update_fee_rate");
 
@@ -274,9 +399,22 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Access: Admin only
-    pub fn update_max_discount(env: Env, rate: u32) -> Result<(), ContractError> {
+/// `update_max_discount` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `rate` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn update_max_discount(env: Env, rate: u32) -> Result<(), ContractError> {
         require_admin(&env)?;
+        validate_max_discount(rate)?;
         check_rate_limit(&env, "update_max_discount", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
         record_admin_action(&env, "update_max_discount");
 
@@ -306,9 +444,21 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Update reputation decay parameters. Admin or governance only.
-    /// Access: Admin only
-    pub fn update_decay_params(
+/// Update reputation decay parameters. Admin or governance only.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `rate_bps` — see signature
+/// * `period_ledgers` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn update_decay_params(
         env: Env,
         rate_bps: u32,
         period_ledgers: u64,
@@ -359,8 +509,20 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Access: Admin only
-    pub fn set_distribution_contract(
+/// `set_distribution_contract` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `distribution_contract` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_distribution_contract(
         env: Env,
         distribution_contract: Address,
     ) -> Result<(), ContractError> {
@@ -395,8 +557,20 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Access: Admin only
-    pub fn set_price_oracle(env: Env, oracle: Address) -> Result<(), ContractError> {
+/// `set_price_oracle` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `oracle` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_price_oracle(env: Env, oracle: Address) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "set_price_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
         record_admin_action(&env, "set_price_oracle");
@@ -421,12 +595,20 @@ impl InvoiceLiquidityContract {
         crate::storage::get_config(&env).and_then(|config| config.price_oracle)
     }
 
-    /// Update the maximum oracle data age in ledgers. Admin / governance only.
-    ///
-    /// Setting this to 0 disables the freshness check entirely (not recommended
-    /// for production — stale data is as dangerous as no oracle).
-    /// Access: Admin only
-    pub fn set_max_oracle_age(env: Env, max_age_ledgers: u64) -> Result<(), ContractError> {
+/// Update the maximum oracle data age in ledgers. Admin / governance only.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `max_age_ledgers` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_max_oracle_age(env: Env, max_age_ledgers: u64) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "set_max_oracle_age", DEFAULT_RATE_LIMIT_LEDGERS)?;
         record_admin_action(&env, "set_max_oracle_age");
@@ -531,6 +713,10 @@ impl InvoiceLiquidityContract {
     /// Unlike `fund_invoice`'s inline check, this never errors on stale or
     /// unverified data — it only reports the observation — making it safe
     /// for off-chain monitors/keepers to poll independent of funding activity.
+    /// It also drives Issue #1048's half-open circuit-breaker auto-recovery:
+    /// each healthy observation from a tripped oracle advances its recovery
+    /// streak (a `fund_invoice` call cannot, since it rejects before querying
+    /// while the breaker is open).
     /// Access: Anyone
     pub fn check_oracle_health(
         env: Env,
@@ -541,20 +727,86 @@ impl InvoiceLiquidityContract {
         oracle_registry::check_oracle_health(env, feed_type, token, payer)
     }
 
+    /// Issue #1049: permissionless, never-erroring diagnostic for the Identity
+    /// verification gate. It runs the *same* shared decision logic as
+    /// `fund_invoice` (multi-oracle quorum, then the legacy single-oracle
+    /// path: circuit breaker, timestamp monotonicity, duplicate-update cap,
+    /// ledger freshness, verified flag) — but reports the outcome instead of
+    /// erroring, so its side effects actually commit: the
+    /// `oracle_stale_data_rejected` and `oracle_feeder_disagreement` failure
+    /// events and the recorded oracle health. `fund_invoice` still returns
+    /// `Err` on every failing outcome, and Soroban rolls back events for an
+    /// `Err`-returning invocation, which is why those failures need this
+    /// committed diagnostic to be observable on chain.
+    ///
+    /// Returns `IdentityVerificationOutcome::Verified` when the payer passes
+    /// the gate (or when no oracle is resolvable — the historical fail-open).
+    /// The recorded health also drives Issue #1048's half-open circuit-breaker
+    /// auto-recovery, exactly like `check_oracle_health`.
+    /// Access: Anyone
+    pub fn check_oracle_verification(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+        payer: Address,
+    ) -> oracle_registry::IdentityVerificationOutcome {
+        oracle_registry::check_oracle_verification(env, feed_type, token, payer)
+    }
+
+    /// Issue #1055: the whole recorded oracle configuration + health state for
+    /// `feed_type` + `token` in a single call — the resolved oracle, the last
+    /// health snapshot, the circuit-breaker flag, in-progress recovery, the
+    /// registered Identity quorum + threshold, and the registered price
+    /// sources. This is the one call an off-chain `/health` probe should use to
+    /// answer "is this feed's oracle gating healthy?".
+    ///
+    /// Cheap by construction: it makes **no** cross-contract calls and writes
+    /// nothing — every field is a local read of already-recorded state — so it
+    /// is safe to poll frequently and while the contract is paused. For the
+    /// *live* per-feeder health of a multi-oracle Identity quorum (which the
+    /// single-oracle health snapshot never records), use
+    /// `check_identity_quorum_health`.
+    /// Access: Anyone
+    pub fn get_oracle_status(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+    ) -> oracle_registry::OracleStatusView {
+        oracle_registry::get_oracle_status(env, feed_type, token)
+    }
+
     /// Whether the oracle circuit breaker for `feed_type` + `token` is
     /// currently tripped (from `MAX_CONSECUTIVE_STALE_QUERIES` consecutive
     /// stale responses) and therefore excluded from `fund_invoice`'s
-    /// oracle-gated resolution until governance calls
-    /// `reset_oracle_circuit`.
+    /// oracle-gated resolution. A tripped breaker is cleared either by
+    /// governance's `reset_oracle_circuit` fast path or automatically once
+    /// the tripping oracle demonstrates a sustained run of healthy
+    /// observations (Issue #1048).
     /// Access: Anyone
     pub fn is_oracle_circuit_tripped(env: Env, feed_type: OracleFeedType, token: Address) -> bool {
         oracle_registry::is_oracle_circuit_tripped(&env, feed_type, &token)
     }
 
-    /// Reset a tripped oracle circuit breaker for `feed_type` + `token`.
-    /// There is no automatic recovery on a single fresh query — this
-    /// explicit, governance-gated call is required, so a flapping oracle
-    /// can't quietly resume being trusted by the funding path.
+    /// Issue #1048: the in-progress half-open recovery of a tripped breaker
+    /// for `feed_type` + `token` — the tripping oracle plus the length and
+    /// start ledger of its current healthy-observation streak — or `None`
+    /// when nothing is recovering. Lets operators observe whether a breaker
+    /// is on track to auto-recover or is stuck (feeding the
+    /// `oracle_circuit_recovered` event).
+    /// Access: Anyone
+    pub fn get_circuit_recovery_state(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+    ) -> Option<oracle_registry::CircuitRecoveryState> {
+        oracle_registry::get_circuit_recovery_state(env, feed_type, token)
+    }
+
+    /// Reset a tripped oracle circuit breaker for `feed_type` + `token`. This
+    /// explicit, governance-gated call is the fast path; a breaker also
+    /// auto-recovers (Issue #1048) once the tripping oracle serves a sustained
+    /// run of fresh, advancing responses — never on a single fresh query, so
+    /// a flapping oracle can't quietly resume being trusted.
     /// Access: Admin only (governance-controlled via cross-contract proposal
     /// execution, same pattern as `register_oracle` / `remove_oracle`).
     pub fn reset_oracle_circuit(
@@ -611,6 +863,82 @@ impl InvoiceLiquidityContract {
     /// Access: Anyone
     pub fn get_max_price_deviation_bps(env: Env) -> u32 {
         oracle_registry::get_max_price_deviation_bps(env)
+    }
+
+    // ── Issue #1047: multi-oracle Identity quorum ──────────────────────
+
+    /// Register `oracle` as an Identity feeder in `feed_type`'s multi-oracle
+    /// quorum list. When the list is non-empty, `fund_invoice`'s
+    /// oracle-gated path queries every registered feeder and requires the
+    /// configured quorum (`set_identity_quorum`) to agree the payer is
+    /// verified; disagreement fails closed. An empty list preserves the
+    /// prior single-oracle behavior.
+    /// Access: Admin only (governance-controlled via cross-contract proposal
+    /// execution, same pattern as `register_oracle` / `add_price_source`).
+    pub fn add_identity_oracle(
+        env: Env,
+        feed_type: OracleFeedType,
+        oracle: Address,
+    ) -> Result<(), ContractError> {
+        oracle_registry::add_identity_oracle(&env, feed_type, oracle)
+    }
+
+    /// Remove `oracle` from `feed_type`'s Identity-oracle quorum list.
+    /// Access: Admin only.
+    pub fn remove_identity_oracle(
+        env: Env,
+        feed_type: OracleFeedType,
+        oracle: Address,
+    ) -> Result<(), ContractError> {
+        oracle_registry::remove_identity_oracle(&env, feed_type, oracle)
+    }
+
+    /// The currently registered Identity oracles for `feed_type`.
+    /// Access: Anyone
+    pub fn get_identity_oracles(env: Env, feed_type: OracleFeedType) -> soroban_sdk::Vec<Address> {
+        oracle_registry::get_identity_oracles(env, feed_type)
+    }
+
+    /// Set the number of registered Identity oracles that must agree the payer
+    /// is verified before oracle-gated funding proceeds (the `N` in `N`-of-`M`).
+    /// Must be in `[1, MAX_IDENTITY_ORACLES_PER_FEED]`.
+    /// Access: Admin only.
+    pub fn set_identity_quorum(env: Env, quorum: u32) -> Result<(), ContractError> {
+        oracle_registry::set_identity_quorum(&env, quorum)
+    }
+
+    /// The currently configured Identity verification quorum. Defaults to
+    /// [`oracle_registry::DEFAULT_IDENTITY_QUORUM`] (1) until set.
+    /// Access: Anyone
+    pub fn get_identity_quorum(env: Env) -> u32 {
+        oracle_registry::get_identity_quorum(env)
+    }
+
+    /// Issue #1055: the *live* health of the registered Identity quorum for
+    /// `feed_type` + `token` — one `FeederHealth` observation per registered
+    /// feeder (index-aligned with `feeders`), the count that agreed, the
+    /// configured threshold, and whether the quorum is currently met.
+    ///
+    /// This fills the observability gap the single-oracle health snapshot
+    /// leaves: the quorum path never writes `OracleHealth`, so `get_oracle_health`
+    /// (and `get_oracle_status`) report `None` in quorum mode no matter how
+    /// often verification runs. Here each feeder is probed and reported as
+    /// `Verified` / `Unverified` / `Stale` / `Unreachable`, using the **same**
+    /// predicate the funding gate applies, so a silently degraded feeder is
+    /// visible before it makes funding fail closed.
+    ///
+    /// Permissionless and never-erroring — an unreachable feeder is reported,
+    /// not propagated. Writes and emits nothing; the fan-out is bounded by
+    /// `MAX_IDENTITY_ORACLES_PER_FEED`. When no feeder is registered the list
+    /// is empty and `quorum_met` is `false` (the single-oracle chain governs).
+    /// Access: Anyone
+    pub fn check_identity_quorum_health(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+        payer: Address,
+    ) -> oracle_registry::IdentityQuorumHealth {
+        oracle_registry::check_identity_quorum_health(env, feed_type, token, payer)
     }
 
     /// Query every registered price source for `feed_type` + `token` and
@@ -683,20 +1011,26 @@ impl InvoiceLiquidityContract {
     /// Windowed TWAP average for `feed_type` + `token`, or `None` when
     /// fewer than two in-window samples exist.
     /// Access: Anyone
-    pub fn get_twap_price(
-        env: Env,
-        feed_type: OracleFeedType,
-        token: Address,
-    ) -> Option<i128> {
+    pub fn get_twap_price(env: Env, feed_type: OracleFeedType, token: Address) -> Option<i128> {
         oracle_registry::get_twap_price(&env, feed_type, &token)
     }
 
     // ── Issue #529: insurance pool integration ────────────────────
 
-    /// Configure the deployed insurance pool contract address consulted by
-    /// `claim_default` to compensate enrolled LPs on a confirmed default.
-    /// Access: Admin only
-    pub fn set_insurance_pool(env: Env, pool: Address) -> Result<(), ContractError> {
+/// Configure the deployed insurance pool contract address consulted by
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `pool` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_insurance_pool(env: Env, pool: Address) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "set_insurance_pool", DEFAULT_RATE_LIMIT_LEDGERS)?;
         record_admin_action(&env, "set_insurance_pool");
@@ -710,20 +1044,39 @@ impl InvoiceLiquidityContract {
         crate::storage::get_insurance_pool(&env)
     }
 
-    /// Access: Admin only
-    pub fn add_token(env: Env, token: Address, decimals: u32) -> Result<(), ContractError> {
+/// `add_token` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `token` — see signature
+/// * `decimals` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn add_token(env: Env, token: Address, decimals: u32) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "add_token", DEFAULT_RATE_LIMIT_LEDGERS)?;
         record_admin_action(&env, "add_token");
 
+        // Issue #1167: resolve the admin via the checked helper so a missing
+        // Admin key returns `Unauthorized` instead of trapping the host.
+        let admin_address: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+
+        // Issue #1070: the declared precision must match the token's own
+        // `decimals()`; tokens that cannot report decimals are rejected.
+        token_safety::validate_token_decimals(&env, &token, decimals)?;
+        // Issue #1073: the token must expose SAC authorization flags, and
+        // this contract and the admin must be authorized holders.
+        token_safety::validate_sac_authorization(&env, &token, &admin_address)?;
+
         let token_client = token_client(&env, &token);
         let contract_address = env.current_contract_address();
         let test_amount: i128 = 1_000_000;
-        let admin_address: Address = env
-            .storage()
-            .instance()
-            .get(&crate::storage::DataKey::Admin)
-            .unwrap();
         let before_balance = token_client.balance(&contract_address);
 
         token_client.transfer(&admin_address, &contract_address, &test_amount);
@@ -771,8 +1124,20 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Access: Admin only
-    pub fn remove_token(env: Env, token: Address) -> Result<(), ContractError> {
+/// `remove_token` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `token` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn remove_token(env: Env, token: Address) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "remove_token", DEFAULT_RATE_LIMIT_LEDGERS)?;
         record_admin_action(&env, "remove_token");
@@ -807,9 +1172,9 @@ impl InvoiceLiquidityContract {
     /// Return the registered decimal precision for a token.
     ///
     /// Returns `None` when the token has never been registered via
-    /// `add_token` or `initialize`. For the two bootstrap tokens (USDC at 6
-    /// decimals and XLM at 7 decimals) these are set automatically during
-    /// `initialize`.
+    /// `add_token` or `initialize`. The bootstrap tokens (USDC and EURC at
+    /// 6 decimals, XLM at 7) are set automatically during `initialize`;
+    /// legacy deployments are backfilled by `migrate` (Issue #1070).
     ///
     /// Access: Anyone
     pub fn get_token_decimals(env: Env, token: Address) -> Option<u32> {
@@ -818,11 +1183,139 @@ impl InvoiceLiquidityContract {
             .get(&crate::storage::DataKey::TokenDecimals(token))
     }
 
+    /// Issue #1069: compare `token`'s registered decimals against what it
+    /// reports via `decimals()` right now. `initialize`'s bootstrap tokens
+    /// (USDC, EURC at 6; XLM at 7) are registered without ever being
+    /// checked against the token itself — unlike `add_token`, which always
+    /// validates. On Stellar Mainnet, classic-asset SACs (including real
+    /// USDC/EURC) report 7 decimals, so a real deployment is likely already
+    /// diverged for USDC/EURC specifically; see docs/token-safety.md's
+    /// "Known limitations". This lets any off-chain monitor detect that
+    /// divergence instead of it being silently assumed away. A `None` in
+    /// either field of the result means that side couldn't be determined
+    /// (not approved yet, or the token can't currently answer `decimals()`)
+    /// — it does not by itself indicate a mismatch.
+    ///
+    /// Access: Anyone
+    pub fn audit_token_decimals(env: Env, token: Address) -> token_safety::TokenDecimalsAudit {
+        token_safety::audit_token_decimals(&env, &token)
+    }
+
+    /// Issue #1069: correct an *already-approved* token's registered
+    /// decimals to match a value re-validated against the token's own
+    /// `decimals()` — the same check `add_token` applies when a token is
+    /// first approved. Exists for tokens approved before that validation
+    /// existed, most notably `initialize`'s bootstrap tokens (see
+    /// `audit_token_decimals` above for why those are likely wrong on a
+    /// real deployment). Does not approve a new token, move any funds, or
+    /// retroactively change any existing invoice's stored `amount` — it
+    /// only changes the minimum-amount validation applied to invoices
+    /// submitted *after* this call, in `token`.
+    ///
+    /// # Errors
+    /// * `Unauthorized` if caller is not admin, or if `token` is not
+    ///   currently approved.
+    /// * `TokenDecimalsUnavailable` / `InvalidTokenDecimals` if `decimals`
+    ///   does not match what the token itself reports.
+    ///
+    /// Access: Admin only
+    pub fn correct_token_decimals(
+        env: Env,
+        token: Address,
+        decimals: u32,
+    ) -> Result<(), ContractError> {
+        require_admin(&env)?;
+        if !is_approved_token(&env, &token) {
+            return Err(ContractError::Unauthorized);
+        }
+        check_rate_limit(&env, "correct_token_decimals", DEFAULT_RATE_LIMIT_LEDGERS)?;
+        token_safety::validate_token_decimals(&env, &token, decimals)?;
+
+        let old_decimals = env
+            .storage()
+            .persistent()
+            .get(&crate::storage::DataKey::TokenDecimals(token.clone()));
+
+        record_admin_action(&env, "correct_token_decimals");
+        env.storage().persistent().set(
+            &crate::storage::DataKey::TokenDecimals(token.clone()),
+            &decimals,
+        );
+
+        let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        env.events().publish(
+            (Symbol::new(&env, "token_decimals_corrected"), token.clone()),
+            TokenDecimalsCorrected {
+                token,
+                old_decimals: old_decimals.unwrap_or(decimals),
+                new_decimals: decimals,
+                updated_by,
+            },
+        );
+        Ok(())
+    }
+
+    /// Issue #1072: amount of `token` escrowed for `recipient` because their
+    /// trustline was frozen when a payout or refund was due.
+    ///
+    /// Access: Anyone
+    pub fn get_pending_payout(env: Env, recipient: Address, token: Address) -> i128 {
+        token_safety::pending_payout(&env, &recipient, &token)
+    }
+
+    /// Issue #1072: withdraw an escrowed payout once `recipient`'s trustline
+    /// is authorized again.
+    ///
+    /// # Arguments
+    /// * `env` — host environment
+    /// * `recipient` — address the payout was escrowed for
+    /// * `token` — token the payout is denominated in
+    ///
+    /// # Returns
+    /// * `Ok(amount)` — the amount transferred to `recipient`
+    ///
+    /// # Errors
+    /// * `NothingToClaim` if nothing is escrowed for `(recipient, token)`
+    /// * `AccountFrozen` while `recipient` is still deauthorized
+    /// * `InsufficientContractBalance` if an issuer clawback left the
+    ///   contract unable to cover it
+    /// * `ContractPaused` / `Reentrancy`
+    ///
+    /// The escrow entry is left intact on every error path.
+    ///
+    /// Access: `recipient` (require_auth)
+    pub fn claim_pending_payout(
+        env: Env,
+        recipient: Address,
+        token: Address,
+    ) -> Result<i128, ContractError> {
+        lock_reentrancy(&env)?;
+        if is_paused(&env) {
+            unlock_reentrancy(&env);
+            return Err(ContractError::ContractPaused);
+        }
+        recipient.require_auth();
+        let amount = token_safety::claim_pending(&env, &recipient, &token)?;
+        unlock_reentrancy(&env);
+        Ok(amount)
+    }
+
     // ------------------------------------------------------------
     // pause / unpause (emergency controls)
     // ------------------------------------------------------------
-    /// Access: Admin only
-    pub fn pause(env: Env) -> Result<(), ContractError> {
+/// `pause` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn pause(env: Env) -> Result<(), ContractError> {
         require_admin(&env)?;
         record_admin_action(&env, "pause");
 
@@ -836,8 +1329,19 @@ impl InvoiceLiquidityContract {
         Ok(())
     }
 
-    /// Access: Admin only
-    pub fn unpause(env: Env) -> Result<(), ContractError> {
+/// `unpause` contract entry point.
+///
+/// # Arguments
+/// * `env` — host environment
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn unpause(env: Env) -> Result<(), ContractError> {
         require_admin(&env)?;
         record_admin_action(&env, "unpause");
 
@@ -909,7 +1413,12 @@ impl InvoiceLiquidityContract {
 
     /// Propose a new protocol fee rate via the multisig flow.
     /// Access: configured multisig signer only
-    pub fn propose_set_fee_rate(env: Env, proposer: Address, rate: u32) -> Result<u64, ContractError> {
+    pub fn propose_set_fee_rate(
+        env: Env,
+        proposer: Address,
+        rate: u32,
+    ) -> Result<u64, ContractError> {
+        validate_fee_rate(rate)?;
         multisig::propose(&env, &proposer, multisig::AdminAction::SetFeeRate(rate))
     }
 
@@ -920,6 +1429,7 @@ impl InvoiceLiquidityContract {
         proposer: Address,
         rate: u32,
     ) -> Result<u64, ContractError> {
+        validate_max_discount(rate)?;
         multisig::propose(&env, &proposer, multisig::AdminAction::SetMaxDiscount(rate))
     }
 
@@ -934,10 +1444,7 @@ impl InvoiceLiquidityContract {
         multisig::propose(
             &env,
             &proposer,
-            multisig::AdminAction::UpdateMultisig {
-                new_signers,
-                new_threshold,
-            },
+            multisig::AdminAction::UpdateMultisig(new_signers, new_threshold),
         )
     }
 
@@ -955,17 +1462,16 @@ impl InvoiceLiquidityContract {
         multisig::propose(
             &env,
             &proposer,
-            multisig::AdminAction::RotateSigner {
-                old_signer,
-                new_signer,
-            },
+            multisig::AdminAction::RotateSigner(old_signer, new_signer),
         )
     }
 
     /// Returns the currently scheduled signer rotation, if any (Issue #640).
     /// Access: Anyone
     pub fn get_pending_signer_rotation(env: Env) -> Option<multisig::PendingRotation> {
-        env.storage().instance().get(&DataKey::PendingSignerRotation)
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingSignerRotation)
     }
 
     /// Finalize a scheduled signer rotation once its timelock has elapsed,
@@ -1009,7 +1515,11 @@ impl InvoiceLiquidityContract {
     /// Execute a multisig proposal once its approval threshold has been
     /// met, applying the action it authorized.
     /// Access: configured multisig signer only
-    pub fn execute_proposal(env: Env, caller: Address, proposal_id: u64) -> Result<(), ContractError> {
+    pub fn execute_proposal(
+        env: Env,
+        caller: Address,
+        proposal_id: u64,
+    ) -> Result<(), ContractError> {
         let action = multisig::execute(&env, &caller, proposal_id)?;
         match action {
             multisig::AdminAction::Pause => {
@@ -1052,11 +1562,20 @@ impl InvoiceLiquidityContract {
                 );
             }
             multisig::AdminAction::SetFeeRate(rate) => {
-                let old_rate: u32 = env.storage().instance().get(&StorageKey::FeeRate).unwrap_or(0);
+                validate_fee_rate(rate)?;
+                let old_rate: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&StorageKey::FeeRate)
+                    .unwrap_or(0);
                 env.storage().instance().set(&StorageKey::FeeRate, &rate);
                 let pn = Symbol::new(&env, "protocol_fee_rate_bps");
                 env.events().publish(
-                    (Symbol::new(&env, "parameter_updated"), pn.clone(), caller.clone()),
+                    (
+                        Symbol::new(&env, "parameter_updated"),
+                        pn.clone(),
+                        caller.clone(),
+                    ),
                     ParameterUpdated {
                         param_name: pn,
                         old_value: old_rate as i128,
@@ -1066,15 +1585,22 @@ impl InvoiceLiquidityContract {
                 );
             }
             multisig::AdminAction::SetMaxDiscount(rate) => {
+                validate_max_discount(rate)?;
                 let old_rate: u32 = env
                     .storage()
                     .instance()
                     .get(&StorageKey::MaxDiscountRate)
                     .unwrap_or(0);
-                env.storage().instance().set(&StorageKey::MaxDiscountRate, &rate);
+                env.storage()
+                    .instance()
+                    .set(&StorageKey::MaxDiscountRate, &rate);
                 let pn = Symbol::new(&env, "max_discount_rate_bps");
                 env.events().publish(
-                    (Symbol::new(&env, "parameter_updated"), pn.clone(), caller.clone()),
+                    (
+                        Symbol::new(&env, "parameter_updated"),
+                        pn.clone(),
+                        caller.clone(),
+                    ),
                     ParameterUpdated {
                         param_name: pn,
                         old_value: old_rate as i128,
@@ -1083,10 +1609,7 @@ impl InvoiceLiquidityContract {
                     },
                 );
             }
-            multisig::AdminAction::UpdateMultisig {
-                new_signers,
-                new_threshold,
-            } => {
+            multisig::AdminAction::UpdateMultisig(new_signers, new_threshold) => {
                 if !multisig::is_valid_config(&new_signers, new_threshold) {
                     return Err(ContractError::InvalidMultisigConfig);
                 }
@@ -1094,12 +1617,11 @@ impl InvoiceLiquidityContract {
                     signers: new_signers,
                     threshold: new_threshold,
                 };
-                env.storage().instance().set(&DataKey::MultisigAdmin, &updated);
+                env.storage()
+                    .instance()
+                    .set(&DataKey::MultisigAdmin, &updated);
             }
-            multisig::AdminAction::RotateSigner {
-                old_signer,
-                new_signer,
-            } => {
+            multisig::AdminAction::RotateSigner(old_signer, new_signer) => {
                 let rotation =
                     multisig::schedule_rotation(&env, old_signer.clone(), new_signer.clone())?;
                 env.events().publish(
@@ -1118,27 +1640,33 @@ impl InvoiceLiquidityContract {
     // ------------------------------------------------------------
     // upgrade (Issue #48, #539)
     // ------------------------------------------------------------
-    /// Upgrade the contract to a new WASM hash.
-    ///
-    /// Only the admin can trigger an upgrade. The function performs the
-    /// actual on-chain WASM replacement via the Soroban deployer API,
-    /// records the upgrade in storage, and emits an event for audit.
-    ///
-    /// # Arguments
-    /// - `env`: The Soroban environment
-    /// - `new_wasm_hash`: The hash of the new WASM binary to upgrade to (32 bytes)
-    ///
-    /// # Returns
-    /// - `Ok(())` if the upgrade succeeded
-    /// - `Err(ContractError)` if called by non-admin
-    ///
-    /// Access: Admin only
-    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError> {
+/// Upgrade the contract to a new WASM hash.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `new_wasm_hash` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "upgrade", UPGRADE_COOLDOWN_LEDGERS)?;
         record_admin_action(&env, "upgrade");
 
         let admin = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+
+        // Issue #1082: Reject the upgrade if any live persistent storage entry
+        // that carries TTL-managed data (InvoiceCore, InvoiceMetadata, FundQueue,
+        // FundQueueOpenedAt, QueueResolution) has a remaining TTL below the
+        // minimum safety threshold.  This prevents an upgrade from silently
+        // proceeding while critical data is on the verge of expiry, which would
+        // cause data loss in the new WASM without any on-chain indication.
+        crate::storage::validate_ttl_fields_pre_upgrade(&env)?;
 
         // Issue #539: Actually perform the upgrade via the Soroban deployer.
         env.deployer()
@@ -1166,7 +1694,10 @@ impl InvoiceLiquidityContract {
     }
 
     // Issue #539: Return the current on-chain storage schema version.
-    pub fn get_storage_version(env: Env) -> u32 {
+    /// `get_storage_version` contract entry point.
+///
+/// Access: Anyone
+pub fn get_storage_version(env: Env) -> u32 {
         env.storage()
             .instance()
             .get(&crate::storage::DataKey::StorageVersion)
@@ -1176,6 +1707,13 @@ impl InvoiceLiquidityContract {
     // Issue #539: Migrate storage from an older schema version to the current
     // version. Can only be called by admin. This allows incremental storage
     // layout changes to be applied atomically after an upgrade.
+    //
+    // Issue #859 documented exemption (no rate limit): storage migrations are
+    // one-shot, version-gated (a second call at the current version is a
+    // no-op) ops that typically must run *immediately* after an upgrade —
+    // clamping them to the upgrade cooldown would block time-critical
+    // post-upgrade repairs. Every call is already audited via
+    // `record_admin_action` and gated by `require_admin`.
     pub fn migrate(env: Env) -> Result<u32, ContractError> {
         require_admin(&env)?;
         record_admin_action(&env, "migrate");
@@ -1196,6 +1734,25 @@ impl InvoiceLiquidityContract {
         //     // migrate from v1 to v2
         // }
 
+        // v3 (Issue #1070): submit/batch/convert no longer fall back to 6
+        // decimals. Backfill the bootstrap tokens with the precision they
+        // were effectively using so legacy deployments keep working. Only
+        // missing entries are written; existing values are never changed.
+        if current < 3 {
+            if let Some(config) = crate::storage::get_config(&env) {
+                for (token, decimals) in [
+                    (config.usdc_sac_address, 6_u32),
+                    (config.eurc_sac_address, 6_u32),
+                    (config.xlm_sac_address, 7_u32),
+                ] {
+                    let key = crate::storage::DataKey::TokenDecimals(token);
+                    if !env.storage().persistent().has(&key) {
+                        env.storage().persistent().set(&key, &decimals);
+                    }
+                }
+            }
+        }
+
         env.storage().instance().set(
             &crate::storage::DataKey::StorageVersion,
             &crate::constants::CURRENT_STORAGE_VERSION,
@@ -1213,17 +1770,92 @@ impl InvoiceLiquidityContract {
         Ok(crate::constants::CURRENT_STORAGE_VERSION)
     }
 
-    /// Update the fee tier configuration. Admin or governance only.
+    // ------------------------------------------------------------
+    // rehearse_rollback (Issue #1083)
+    // ------------------------------------------------------------
+    /// Dry-run rollback-safety rehearsal for the invoice storage layout.
     ///
-    /// Fee tiers must be sorted by `min_amount` in ascending order. Each tier
-    /// specifies a minimum invoice amount (inclusive) and a fee rate in basis
-    /// points. The effective fee for an invoice is the fee rate of the first
-    /// tier whose `min_amount` is <= the invoice amount.
+    /// Samples the most-recent `ROLLBACK_SAMPLE_SIZE` invoice IDs and
+    /// verifies that each one satisfies the *rollback-safe invariant*:
     ///
-    /// An empty list disables tiered fees and falls back to the flat FeeRate.
-    /// Access: Admin only
-    pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), ContractError> {
+    /// ```text
+    /// Invoice(id) present  OR  (InvoiceCore(id) AND InvoiceMetadata(id)) both present
+    /// ```
+    ///
+    /// An invoice with only one half of the split format (orphaned entry)
+    /// would be invisible to a v1 (pre-split) WASM after rollback.  This
+    /// function detects such entries **before** a rollback is executed so
+    /// the admin can repair them first.
+    ///
+    /// The function is **read-only** — it never modifies storage.  Calling
+    /// it is safe at any time; there are no side-effects other than the
+    /// emitted event.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(RollbackRehearsalReport)` — all sampled invoices satisfy the
+    ///   invariant; a rollback is safe from a storage-completeness
+    ///   perspective.
+    /// * `Err(RollbackUnsafe)` — at least one orphaned entry was found;
+    ///   **do not roll back** until entries are repaired.
+    ///
+    /// # Access
+    ///
+    /// Admin only (not rate-limited — this is a read-only diagnostic that
+    /// must be callable immediately before a rollback without cooldown
+    /// friction, similar to `migrate`).
+    pub fn rehearse_rollback(
+        env: Env,
+    ) -> Result<crate::events::RollbackRehearsalReport, ContractError> {
         require_admin(&env)?;
+        record_admin_action(&env, "rehearse_rollback");
+
+        let admin = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+
+        // Run the pure storage-completeness check.
+        let report = crate::storage::check_rollback_safety(&env)?;
+
+        // Emit an auditable on-chain event regardless of outcome.
+        // (check_rollback_safety only returns Ok when rollback_safe==true,
+        //  so if we reach here the rehearsal passed.)
+        env.events().publish(
+            (Symbol::new(&env, "rollback_rehearsal"), admin.clone()),
+            RollbackRehearsalCompleted {
+                admin,
+                report: report.clone(),
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(report)
+    }
+
+/// Update the fee tier configuration. Admin or governance only.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `tiers` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), ContractError> {
+        require_admin(&env)?;
+        // Issue #1061: reject a tier configuration larger than the declared
+        // budget before it is stored. `effective_fee_rate` walks the whole list
+        // on every settlement, so this keeps `mark_paid`'s per-invocation cost
+        // bounded regardless of what governance supplies. Checked after
+        // `require_admin` so authorization still takes precedence.
+        if tiers.len() > MAX_FEE_TIERS {
+            return Err(ContractError::TooManyFeeTiers);
+        }
+        for (_, rate) in tiers.iter() {
+            validate_fee_rate(rate)?;
+        }
         check_rate_limit(&env, "update_fee_tiers", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
         record_admin_action(&env, "update_fee_tiers");
         let admin = get_admin(&env).ok_or(ContractError::Unauthorized)?;
@@ -1284,6 +1916,16 @@ impl InvoiceLiquidityContract {
     }
 
     // ------------------------------------------------------------
+    // Pause state (read-only view)
+    // ------------------------------------------------------------
+    /// Whether the contract is currently paused. Complements
+    /// `get_protocol_status` for callers that only need the flag.
+    /// Access: Anyone
+    pub fn is_paused(env: Env) -> bool {
+        crate::invoice::is_paused(&env)
+    }
+
+    // ------------------------------------------------------------
     // get_protocol_status (read-only view — Issue #775)
     // ------------------------------------------------------------
     /// Operationally-relevant protocol state in one call, for public
@@ -1292,8 +1934,7 @@ impl InvoiceLiquidityContract {
     ///
     /// Access: Anyone
     pub fn get_protocol_status(env: Env) -> ProtocolStatus {
-        let admin =
-            get_admin(&env).unwrap_or_else(|| env.current_contract_address());
+        let admin = get_admin(&env).unwrap_or_else(|| env.current_contract_address());
 
         let multisig: Option<multisig::MultisigAdmin> =
             env.storage().instance().get(&DataKey::MultisigAdmin);
@@ -1360,7 +2001,13 @@ impl InvoiceLiquidityContract {
 
         for i in start..end {
             if let Some(id) = invoice_ids.get(i) {
-                result.push_back(load_invoice(&env, id));
+                // Issue #1167: skip a dangling index entry rather than trapping
+                // the whole read-only query via load_invoice's
+                // `expect("invoice not found")`. The paginated views cannot
+                // surface a ContractError, so skipping is the fail-soft path.
+                if let Some(invoice) = try_load_invoice(&env, id) {
+                    result.push_back(invoice);
+                }
             }
         }
 
@@ -1386,7 +2033,13 @@ impl InvoiceLiquidityContract {
 
         for i in start..end {
             if let Some(id) = invoice_ids.get(i) {
-                result.push_back(load_invoice(&env, id));
+                // Issue #1167: skip a dangling index entry rather than trapping
+                // the whole read-only query via load_invoice's
+                // `expect("invoice not found")`. The paginated views cannot
+                // surface a ContractError, so skipping is the fail-soft path.
+                if let Some(invoice) = try_load_invoice(&env, id) {
+                    result.push_back(invoice);
+                }
             }
         }
 
@@ -1397,6 +2050,9 @@ impl InvoiceLiquidityContract {
     // submit_invoice (NOW TOKEN-AWARE)
     // ------------------------------------------------------------
     /// Access: Submitter only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// Starts the lifecycle in `Pending` with `amount_funded == amount_paid == 0` [ST-1].
     pub fn submit_invoice(
         env: Env,
         freelancer: Address,
@@ -1428,15 +2084,18 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::MaxInvoiceAmountExceeded);
         }
 
-        validate_invoice_terms(&env, amount, due_date, discount_rate)?;
-
         // token validation
         if !is_approved_token(&env, &token) {
             return Err(ContractError::Unauthorized);
         }
 
-        // Re-validate amount using token-aware decimal precision now that we
-        // know the token is on the allowlist (and therefore has decimals stored).
+        // Issue #1051: the amount floor is enforced solely through the token's
+        // *registered* decimal precision, which fails closed with
+        // `TokenDecimalsNotConfigured` when absent. The former decimals-blind
+        // pre-check (`validate_invoice_terms`, hardcoded 6-decimal floor) has
+        // been removed: it compared the amount against an assumed scale and so
+        // weakened precision — for a 7-decimal asset it under-enforced the
+        // floor by 10x — had it ever run without this token-aware check after it.
         validate_invoice_terms_with_token(&env, amount, due_date, discount_rate, &token)?;
 
         let id = next_invoice_id(&env)?;
@@ -1494,11 +2153,7 @@ impl InvoiceLiquidityContract {
         );
 
         // Track referral count if provided
-        if let ReferralCode::Present(code) = &referral_code {
-            let key = crate::storage::DataKey::ReferralCount(code.clone());
-            let current: u64 = env.storage().persistent().get(&key).unwrap_or(0);
-            env.storage().persistent().set(&key, &(current + 1));
-        }
+        record_referral(&env, &referral_code)?;
 
         Ok(id)
     }
@@ -1507,6 +2162,10 @@ impl InvoiceLiquidityContract {
     // update_invoice
     // ------------------------------------------------------------
     /// Access: Submitter only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Pending -> Pending` only; terms can change only while nothing is funded [ST-1]. The
+    /// `Expired` write on the error path is rolled back [NE-4].
     pub fn update_invoice(
         env: Env,
         freelancer: Address,
@@ -1523,7 +2182,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
         require_submitter_by_id(&env, &freelancer, invoice_id)?;
 
         if invoice.status == InvoiceStatus::Pending
@@ -1547,10 +2206,12 @@ impl InvoiceLiquidityContract {
             InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
         }
 
-        validate_invoice_terms(&env, amount, due_date, discount_rate)?;
-
-        // Issue #489: re-validate with token-aware minimum so updating
+        // Issue #489 / #1051: validate with token-aware minimum so updating
         // cannot push the amount below the token-specific floor (e.g. XLM).
+        // The former decimals-blind pre-check (`validate_invoice_terms`, a
+        // hardcoded 6-decimal floor) has been removed: it weakened precision
+        // by comparing the amount against an assumed scale instead of the
+        // token's registered decimals, which fail closed.
         validate_invoice_terms_with_token(&env, amount, due_date, discount_rate, &invoice.token)?;
 
         invoice.amount = amount;
@@ -1599,7 +2260,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
         require_submitter_by_id(&env, &freelancer, invoice_id)?;
 
         // Only allowed in Pending state
@@ -1624,6 +2285,8 @@ impl InvoiceLiquidityContract {
         if !is_approved_token(&env, &new_token) {
             return Err(ContractError::Unauthorized);
         }
+        // Issue #1070: and must have registered decimals.
+        token_safety::registered_token_decimals(&env, &new_token)?;
 
         let old_token = invoice.token.clone();
         invoice.token = new_token.clone();
@@ -1645,7 +2308,24 @@ impl InvoiceLiquidityContract {
     // ------------------------------------------------------------
     // submit_invoices_batch
     // ------------------------------------------------------------
-    /// Access: Submitter only
+    /// Access: Submitter only (every distinct `freelancer` in the batch must authorize)
+    ///
+    /// # Atomicity (audited, Issue: batch partial-failure)
+    /// The batch is **all-or-nothing**. Any `Err` returned from this function
+    /// makes the whole contract invocation fail, and the Soroban host discards
+    /// every storage write and event made earlier in the same invocation. So a
+    /// failure on invoice N leaves no invoice, submitter-index entry,
+    /// `total_invoices`/`invoices_submitted` increment, referral count or ID
+    /// allocation from invoices `0..N`. There is no partial-success result:
+    /// the call returns either one ID per input invoice (in input order) or an
+    /// error. Callers must not parse a failed call for "which succeeded".
+    ///
+    /// # Per-invoice validation
+    /// Each entry is held to the same rules as [`Self::submit_invoice`]:
+    /// self-invoice, discount-rate cap, governance `max_invoice_amount` cap,
+    /// approved token, token-decimals-aware amount floor, and due-date window.
+    /// Errors are those of `submit_invoice`, plus `BatchTooLarge` (> 10
+    /// entries) and `ContractPaused`. An empty batch is a no-op returning `[]`.
     pub fn submit_invoices_batch(
         env: Env,
         invoices: Vec<InvoiceParams>,
@@ -1658,6 +2338,9 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::BatchTooLarge);
         }
 
+        // Read once; the cap cannot change mid-invocation.
+        let max_invoice_amount = get_max_invoice_amount(&env);
+
         let mut authenticated_freelancers: Vec<Address> = Vec::new(&env);
         let mut ids = Vec::new(&env);
         for params in invoices.iter() {
@@ -1666,13 +2349,30 @@ impl InvoiceLiquidityContract {
                 authenticated_freelancers.push_back(params.freelancer.clone());
             }
 
-            validate_invoice_terms(&env, params.amount, params.due_date, params.discount_rate)?;
+            // Parity with `submit_invoice`: these checks were previously
+            // missing from the batch path, letting a batch bypass them.
+            if params.freelancer == params.payer {
+                return Err(ContractError::SelfInvoice);
+            }
+
+            if params.discount_rate == 0 || params.discount_rate > crate::constants::MAX_DISCOUNT_RATE
+            {
+                return Err(ContractError::InvalidDiscountRate);
+            }
+
+            // Issue #655: governance per-invoice cap (0 = uncapped).
+            if max_invoice_amount > 0 && params.amount > max_invoice_amount {
+                return Err(ContractError::MaxInvoiceAmountExceeded);
+            }
 
             if !is_approved_token(&env, &params.token) {
                 return Err(ContractError::Unauthorized);
             }
 
-            // Re-validate with token-aware decimal precision.
+            // Issue #1051: enforce the amount floor solely through the token's
+            // registered decimal precision (fails closed). The former
+            // decimals-blind pre-check (`validate_invoice_terms`, hardcoded
+            // 6-decimal floor) weakened precision for non-6-decimal assets.
             validate_invoice_terms_with_token(
                 &env,
                 params.amount,
@@ -1738,11 +2438,7 @@ impl InvoiceLiquidityContract {
             );
 
             // Track referral count if provided
-            if let ReferralCode::Present(code) = &params.referral_code {
-                let key = crate::storage::DataKey::ReferralCount(code.clone());
-                let current: u64 = env.storage().persistent().get(&key).unwrap_or(0);
-                env.storage().persistent().set(&key, &(current + 1));
-            }
+            record_referral(&env, &params.referral_code)?;
 
             ids.push_back(id);
         }
@@ -1777,6 +2473,10 @@ impl InvoiceLiquidityContract {
     /// Queue is kept sorted by score (descending) for O(1) resolution.
     /// Access: LP only
     pub fn join_fund_queue(env: Env, lp: Address, invoice_id: u64) -> Result<(), ContractError> {
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+
         require_lp(&env, &lp)?;
 
         if !invoice_exists(&env, invoice_id) {
@@ -1788,7 +2488,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::NotApprovedFunder);
         }
 
-        let invoice = load_invoice(&env, invoice_id);
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
         match invoice.status {
             InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {}
             InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
@@ -1799,8 +2499,18 @@ impl InvoiceLiquidityContract {
             InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
             InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
         }
+        // Issue #1021: a Pending invoice past its due date is effectively
+        // expired even before `expire_invoice` is called; do not queue on it.
+        if env.ledger().timestamp() > u64::from(invoice.due_date) {
+            return Err(ContractError::InvoiceExpired);
+        }
 
         let mut queue = get_fund_queue(&env, invoice_id);
+
+        // Issue #1022: bound queue growth (fail closed).
+        if queue.len() >= crate::constants::MAX_FUND_QUEUE_LEN {
+            return Err(ContractError::QueueFull);
+        }
 
         // Prevent duplicate entries.
         for i in 0..queue.len() {
@@ -1823,6 +2533,27 @@ impl InvoiceLiquidityContract {
                 insert_pos = i;
                 break;
             }
+        }
+
+        // Issue #1095: the queue is bounded. When full, a joiner must strictly
+        // outscore the lowest-scored entry (the tail, since the queue is sorted
+        // descending) and displaces it; otherwise the join is rejected.
+        if queue.len() >= crate::constants::MAX_FUND_QUEUE_LEN {
+            let tail = queue.last().ok_or(ContractError::QueueFull)?;
+            if score <= tail.score {
+                return Err(ContractError::QueueFull);
+            }
+            queue.pop_back();
+            env.events().publish(
+                (Symbol::new(&env, "fund_queue_displaced"), invoice_id),
+                crate::events::FundQueueEntryDisplaced {
+                    invoice_id,
+                    displaced_lp: tail.lp,
+                    displaced_score: tail.score,
+                    new_lp: lp.clone(),
+                    new_score: score,
+                },
+            );
         }
 
         queue.insert(insert_pos, new_request);
@@ -1850,9 +2581,18 @@ impl InvoiceLiquidityContract {
     /// Can be called by anyone once at least one LP has joined the queue.
     ///
     /// **Optimization Note**: The queue is maintained in sorted order (descending score)
-    /// by `join_fund_queue`, so this operation is O(1) — just returning the first element.
-    /// Access: Anyone
+    /// by `join_fund_queue`, so the winning score is always at index 0. The cost is
+    /// O(tied_count) rather than O(1), however: Issue #708's fairness fix scans the
+    /// contiguous top-score prefix (`queue[0..tied_count]`) to pick uniformly among
+    /// ties. That loop is bounded by the queue length — worst case (every entry tied)
+    /// it reads all `MAX_FUND_QUEUE_LEN` entries — which the
+    /// `queue_resolution_tie_fanout` entry in `storage::RESOURCE_ENVELOPE` declares
+    /// and `tests_benchmarks.rs` measures (Issue #1058). Access: Anyone
     pub fn resolve_fund_queue(env: Env, invoice_id: u64) -> Result<Address, ContractError> {
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+
         if !invoice_exists(&env, invoice_id) {
             return Err(ContractError::InvoiceNotFound);
         }
@@ -1861,6 +2601,12 @@ impl InvoiceLiquidityContract {
         if let Some(approved) = get_queue_resolution(&env, invoice_id) {
             return Ok(approved);
         }
+
+        // Issues #1019/#1021: resolution may happen long after LPs joined.
+        // Re-validate the invoice at resolution time and never lock in a
+        // winner for an invoice that can no longer be funded.
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+        Self::require_queueable(&env, &invoice)?;
 
         let queue = get_fund_queue(&env, invoice_id);
         if queue.is_empty() {
@@ -1871,22 +2617,43 @@ impl InvoiceLiquidityContract {
         // that all LPs have a fair window to join before the winner is locked.
         // The delay is measured in ledger sequences (not timestamps) because
         // ledger sequence is monotonically increasing and cannot be manipulated.
-        if let Some(opened_at) = get_fund_queue_opened_at(&env, invoice_id) {
-            let current = env.ledger().sequence();
-            if current < opened_at.saturating_add(QUEUE_DELAY_LEDGERS) {
-                // Emit an attempt event so off-chain monitors can detect MEV
-                // probing even on rejected calls.
+        //
+        // Issue #1013: fail closed, not open, when this record is missing.
+        // The queue checked above is non-empty, so `try_set_fund_queue_opened_at`
+        // must have run when the first LP joined — `FundQueueOpenedAt` can only
+        // be absent here if it was archived (TTL lapsed) or otherwise lost, not
+        // because no delay was ever required. Previously a missing record fell
+        // through this gate silently, letting the queue resolve immediately
+        // with no MEV-mitigation wait at all; now it is rejected instead.
+        let current = env.ledger().sequence();
+        let opened_at = match get_fund_queue_opened_at(&env, invoice_id) {
+            Some(opened_at) => opened_at,
+            None => {
                 env.events().publish(
                     (Symbol::new(&env, "queue_resolve_attempt"), invoice_id),
                     FundQueueResolutionAttempted {
                         invoice_id,
-                        caller_ledger: opened_at,
+                        caller_ledger: 0,
                         attempted_at_ledger: current,
                         success: false,
                     },
                 );
-                return Err(ContractError::QueueNotMature);
+                return Err(ContractError::QueueStateArchived);
             }
+        };
+        if current < opened_at.saturating_add(QUEUE_DELAY_LEDGERS) {
+            // Emit an attempt event so off-chain monitors can detect MEV
+            // probing even on rejected calls.
+            env.events().publish(
+                (Symbol::new(&env, "queue_resolve_attempt"), invoice_id),
+                FundQueueResolutionAttempted {
+                    invoice_id,
+                    caller_ledger: opened_at,
+                    attempted_at_ledger: current,
+                    success: false,
+                },
+            );
+            return Err(ContractError::QueueNotMature);
         }
 
         // Queue is sorted by score (descending), so the highest score is at
@@ -1903,23 +2670,56 @@ impl InvoiceLiquidityContract {
         // (queue[0..tied_count]), since the queue is sorted by score alone.
         // When there's more than one, pick uniformly among them using
         // Soroban's network-seeded PRNG instead of always taking index 0.
-        let best_score = queue.get(0).unwrap().score;
-        let mut tied_count: u32 = 1;
-        while tied_count < queue.len() && queue.get(tied_count).unwrap().score == best_score {
-            tied_count += 1;
+        //
+        // Issue #1019: scores are snapshotted at join time, but resolution
+        // is delayed (QUEUE_DELAY_LEDGERS and beyond), so a snapshot can be
+        // stale. Re-read each LP's *current* score (queue length is capped
+        // by MAX_FUND_QUEUE_LEN) and pick the winner among the current
+        // maximum, so a stale high snapshot cannot win.
+        let mut best_score: u32 = 0;
+        for i in 0..queue.len() {
+            let s = get_lp_score(&env, &queue.get(i).unwrap().lp);
+            if s > best_score {
+                best_score = s;
+            }
         }
+        let mut tied: soroban_sdk::Vec<u32> = soroban_sdk::Vec::new(&env);
+        for i in 0..queue.len() {
+            if get_lp_score(&env, &queue.get(i).unwrap().lp) == best_score {
+                tied.push_back(i);
+            }
+        }
+        let tied_count = tied.len();
         let winner_index: u32 = if tied_count > 1 {
             // GenRange is only implemented for u64 in this soroban-sdk
-            // version — generate as u64, then narrow (safe: tied_count is a
-            // small queue length, well within u32 range).
-            env.prng().gen_range::<u64>(0..u64::from(tied_count)) as u32
+            // version — generate as u64, then narrow (safe: tied.len() is
+            // bounded by MAX_FUND_QUEUE_LEN).
+            tied.get(env.prng().gen_range::<u64>(0..u64::from(tied.len())) as u32)
+                .unwrap()
         } else {
-            0
+            tied.get(0).unwrap()
         };
-        let best_entry = queue.get(winner_index).unwrap();
+        let best_entry = queue
+            .get(winner_index)
+            .ok_or(ContractError::QueueIndexOutOfBounds)?;
         let best_lp = best_entry.lp.clone();
 
         save_queue_resolution(&env, invoice_id, &best_lp);
+
+        // Issue #1027: emit FundQueueTieBroken when the winner was drawn by
+        // PRNG among two or more equally-scored LPs. Lets off-chain
+        // monitors measure tie frequency and per-LP tie-win rates.
+        if tied_count > 1 {
+            env.events().publish(
+                (Symbol::new(&env, "fund_queue_tie_broken"), invoice_id),
+                FundQueueTieBroken {
+                    invoice_id,
+                    tied_count,
+                    winner_index,
+                    approved_lp: best_lp.clone(),
+                },
+            );
+        }
 
         // Emit resolution attempt event (successful).
         let current_ledger = env.ledger().sequence();
@@ -1949,6 +2749,116 @@ impl InvoiceLiquidityContract {
         Ok(best_lp)
     }
 
+    /// Issues #1019/#1021: an invoice can only be queued/resolved while it is
+    /// still fundable. Mirrors the `fund_invoice` status gate.
+    fn require_queueable(env: &Env, invoice: &invoice::Invoice) -> Result<(), ContractError> {
+        match invoice.status {
+            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {}
+            InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
+            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+        }
+        if env.ledger().timestamp() > u64::from(invoice.due_date) {
+            return Err(ContractError::InvoiceExpired);
+        }
+        Ok(())
+    }
+
+    /// Issues #1020/#1021: permissionless recovery for a stuck fund queue.
+    ///
+    /// * Invoice no longer fundable (cancelled, expired, past due, funded,
+    ///   paid, …): delete all queue state for it (bounded storage) and
+    ///   return `Ok(None)`.
+    /// * Invoice fundable and the approved LP has not funded within
+    ///   `QUEUE_RESOLUTION_TTL_LEDGERS` of resolution (shortened to
+    ///   `QUEUE_DELAY_LEDGERS` when the invoice is within
+    ///   `NEAR_EXPIRY_WINDOW_SECS` of its due date): evict the stalled
+    ///   winner, drop the resolution and restart the maturity window for the
+    ///   remaining LPs. Returns `Ok(Some(evicted_lp))`. Evicted LPs may
+    ///   rejoin later.
+    /// * Otherwise `QueueNotStalled`.
+    ///
+    /// Moves no funds and grants no privilege beyond removing the stalled
+    /// winner's exclusive right to fund, so it is safe to leave callable by
+    /// anyone. Access: Anyone
+    pub fn recover_fund_queue(
+        env: Env,
+        invoice_id: u64,
+    ) -> Result<Option<Address>, ContractError> {
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+        let queue = get_fund_queue(&env, invoice_id);
+        let resolution = get_queue_resolution(&env, invoice_id);
+
+        if queue.is_empty() && resolution.is_none() {
+            return Err(ContractError::QueueNotStalled);
+        }
+
+        if Self::require_queueable(&env, &invoice).is_err() {
+            clear_fund_queue_state(&env, invoice_id);
+            env.events().publish(
+                (Symbol::new(&env, "fund_queue_recovered"), invoice_id),
+                FundQueueRecovered {
+                    invoice_id,
+                    evicted_lp: resolution.clone(),
+                    remaining_lps: 0,
+                    purged: true,
+                },
+            );
+            return Ok(None);
+        }
+
+        let winner = resolution.ok_or(ContractError::QueueNotStalled)?;
+        let resolved_at = get_queue_resolved_at(&env, invoice_id).unwrap_or(0);
+        let now_ts = env.ledger().timestamp();
+        let near_expiry =
+            u64::from(invoice.due_date).saturating_sub(now_ts) <= crate::constants::NEAR_EXPIRY_WINDOW_SECS;
+        let grace = if near_expiry {
+            QUEUE_DELAY_LEDGERS
+        } else {
+            crate::constants::QUEUE_RESOLUTION_TTL_LEDGERS
+        };
+        if env.ledger().sequence() < resolved_at.saturating_add(grace) {
+            return Err(ContractError::QueueNotStalled);
+        }
+
+        let mut remaining: soroban_sdk::Vec<invoice::LpFundRequest> = soroban_sdk::Vec::new(&env);
+        for i in 0..queue.len() {
+            let entry = queue.get(i).unwrap();
+            if entry.lp != winner {
+                remaining.push_back(entry);
+            }
+        }
+        reopen_fund_queue(&env, invoice_id, &remaining);
+
+        env.events().publish(
+            (Symbol::new(&env, "fund_queue_recovered"), invoice_id),
+            FundQueueRecovered {
+                invoice_id,
+                evicted_lp: Some(winner.clone()),
+                remaining_lps: remaining.len(),
+                purged: false,
+            },
+        );
+        Ok(Some(winner))
+    }
+
+    /// Issue #1015: report the current TTL (and margin above the pre-upgrade
+    /// safety threshold) for `invoice_id`'s fund-queue-related persistent
+    /// keys, so off-chain monitors can alert on TTL drift before it causes
+    /// an upgrade rejection (Issue #1082) or a `QueueStateArchived` failure
+    /// in `resolve_fund_queue` (Issue #1013).
+    /// Access: Anyone
+    pub fn get_fund_queue_ttl_margins(env: Env, invoice_id: u64) -> FundQueueTtlMargins {
+        crate::invoice::get_fund_queue_ttl_margins(&env, invoice_id)
+    }
+
     // ------------------------------------------------------------
     // fund_invoice (USES invoice.token) — now queue-aware
     // ------------------------------------------------------------
@@ -1959,6 +2869,14 @@ impl InvoiceLiquidityContract {
     /// If the oracle returns `false` (unverified), the call returns
     /// `ContractError::PayerUnverified`. When `false`, the oracle is not
     /// consulted and the existing behaviour is preserved.
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Pending|PartiallyFunded -> PartiallyFunded|Funded`. Requires the
+    /// funding LP's signature [AUTH-2] and `fund_amount > 0` [ACC-4];
+    /// `amount_funded` never exceeds `amount` [ACC-1] and always equals the
+    /// sum of contributions [ACC-3]; `Funded` iff `amount_funded == amount`
+    /// [ACC-5]. A failing transfer or distribution hook reverts everything
+    /// [RB-2].
     pub fn fund_invoice(
         env: Env,
         funder: Address,
@@ -1971,6 +2889,14 @@ impl InvoiceLiquidityContract {
         if is_paused(&env) {
             unlock_reentrancy(&env);
             return Err(ContractError::ContractPaused);
+        }
+
+        // [ACC-4]/[ACC-5]: a non-positive tranche would move a Pending
+        // invoice to PartiallyFunded with `amount_funded == 0` and record a
+        // zero-amount funder (Issue #1159).
+        if fund_amount <= 0 {
+            unlock_reentrancy(&env);
+            return Err(ContractError::InvalidAmount);
         }
 
         require_lp(&env, &funder)?;
@@ -2001,60 +2927,75 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::PayerReputationTooLow);
         }
 
-        // Issues #92 + #93 + #532 + circuit-breaker: optional oracle
+        // Issues #92 + #93 + #532 + circuit-breaker + #1047: optional oracle
         // verification with a data-freshness guard. When
         // require_oracle_verification is true, the oracle registry is
-        // queried for the Identity feed, resolved per the invoice's token
-        // (per-token override, then feed-type default, then the legacy
-        // price_oracle config field) — skipping any level that's
-        // circuit-tripped from repeated staleness. If nothing was ever
-        // registered, the flag is a no-op (existing fail-open behavior). If
-        // everything registered is circuit-tripped, funding is rejected
-        // rather than silently proceeding as if no oracle existed.
+        // consulted for the Identity feed. Two modes:
+        //   * Issue #1047 (multi-oracle quorum): if governance has registered
+        //     Identity feeders via `add_identity_oracle`, EVERY registered
+        //     feeder is queried and the configured quorum
+        //     (`set_identity_quorum`) must agree the payer is verified with
+        //     fresh data. Disagreement fails closed as `PayerUnverified`.
+        //   * Legacy single-oracle mode (empty quorum list): resolved per the
+        //     invoice's token (per-token override, then feed-type default,
+        //     then the legacy price_oracle config field) — skipping any level
+        //     that's circuit-tripped from repeated staleness.
+        // If nothing was ever registered, the flag is a no-op (existing
+        // fail-open behavior). If everything registered is circuit-tripped,
+        // funding is rejected rather than silently proceeding as if no oracle
+        // existed.
         if require_oracle_verification {
-            let resolution = oracle_registry::resolve_oracle_for_verification(
+            // Issue #93: the max age bound is shared by the multi-oracle quorum
+            // check and the single-oracle path below.
+            let max_age = crate::storage::get_config(&env)
+                .map(|c| c.max_oracle_age_ledgers)
+                .unwrap_or(DEFAULT_MAX_ORACLE_AGE_LEDGERS);
+
+            // Issue #1049: run the *shared* identity gate. The exact same helper
+            // backs the public, never-erroring `check_oracle_verification`
+            // diagnostic — the only path whose stale / disagreement events can
+            // survive into a ledger, because an `Err`-returning invocation rolls
+            // every emitted event (and storage write) back. This block therefore
+            // keeps returning the same errors as before, but the decision itself
+            // — and the order it is reached in (quorum → circuit → monotonicity →
+            // duplicate → health record → freshness → verified) — now lives in
+            // one place so the two paths can never drift.
+            match oracle_registry::evaluate_identity_verification(
                 &env,
                 OracleFeedType::Identity,
                 &invoice.token,
-            );
-            if resolution == oracle_registry::OracleResolution::CircuitOpen {
-                return Err(ContractError::OracleCircuitOpen);
-            }
-            if let oracle_registry::OracleResolution::Available(oracle_addr) = resolution {
-                let response: OracleVerificationResponse = env.invoke_contract(
-                    &oracle_addr,
-                    &Symbol::new(&env, "get_payer_data"),
-                    vec![&env, invoice.payer.clone().into_val(&env)],
-                );
-
-                // Issue #93: reject stale oracle data.
-                // Staleness = current_ledger_sequence - oracle.timestamp >= max_oracle_age_ledgers.
-                // If max_oracle_age_ledgers == 0 the check is disabled (governance escape hatch).
-                let max_age = crate::storage::get_config(&env)
-                    .map(|c| c.max_oracle_age_ledgers)
-                    .unwrap_or(DEFAULT_MAX_ORACLE_AGE_LEDGERS);
-
-                // Issue #532: record health (staleness) for this oracle
-                // regardless of outcome, so monitoring sees every query.
-                oracle_registry::record_oracle_health(
-                    &env,
-                    OracleFeedType::Identity,
-                    &invoice.token,
-                    &oracle_addr,
-                    response.timestamp,
-                    max_age,
-                );
-
-                if max_age > 0 {
-                    let current_ledger = env.ledger().sequence() as u64;
-                    let age = current_ledger.saturating_sub(response.timestamp as u64);
-                    if age >= max_age {
-                        return Err(ContractError::OracleDataStale);
-                    }
+                &invoice.payer,
+                max_age,
+            ) {
+                oracle_registry::IdentityVerificationOutcome::Verified => {
+                    // Payer is verified: either the multi-oracle quorum agreed, or
+                    // the legacy single-oracle path returned fresh + verified data
+                    // (or no oracle was resolvable — the historical fail-open).
                 }
-
-                // Issue #92: reject unverified payers.
-                if !response.is_verified {
+                // Issue #1047: feeders disagreed (or too few responded fresh +
+                // verified) — fail closed.
+                oracle_registry::IdentityVerificationOutcome::QuorumDisagreement => {
+                    return Err(ContractError::PayerUnverified);
+                }
+                // Everything registered for this feed is circuit-tripped from
+                // repeated staleness — reject rather than silently proceeding.
+                oracle_registry::IdentityVerificationOutcome::CircuitOpen => {
+                    return Err(ContractError::OracleCircuitOpen);
+                }
+                // Issue #1052: replayed / rolled-back data timestamp.
+                oracle_registry::IdentityVerificationOutcome::TimestampRegression => {
+                    return Err(ContractError::OracleTimestampRegression);
+                }
+                // Issue #1053: too many consecutive identical timestamps.
+                oracle_registry::IdentityVerificationOutcome::DuplicateUpdate => {
+                    return Err(ContractError::OracleDuplicateUpdate);
+                }
+                // Issue #93 / #1050: stale (or future-dated) oracle data.
+                oracle_registry::IdentityVerificationOutcome::Stale => {
+                    return Err(ContractError::OracleDataStale);
+                }
+                // Issue #92: oracle reports the payer is unverified.
+                oracle_registry::IdentityVerificationOutcome::Unverified => {
                     return Err(ContractError::PayerUnverified);
                 }
             }
@@ -2130,13 +3071,24 @@ impl InvoiceLiquidityContract {
             / 10_000;
         let cost = normalized_fund_amount.saturating_sub(fund_discount);
 
+        // Issue #1072: a frozen funder gets a typed error rather than an
+        // opaque transfer trap. If this funding completes the invoice, the
+        // freelancer must also be able to receive, so the LP never pays into
+        // an invoice whose payout cannot be delivered.
+        token_safety::require_authorized(&env, &invoice.token, &funder)?;
+        if prospective_funded == invoice.amount {
+            token_safety::require_authorized(&env, &invoice.token, &invoice.freelancer)?;
+        }
+
         token.transfer(&funder, &contract_address, &cost);
 
         // --- Update contributor list ---
         let mut funders = get_invoice_funders(&env, invoice_id);
         let mut found = false;
         for i in 0..funders.len() {
-            let (addr, amt) = funders.get(i).unwrap();
+            let (addr, amt) = funders
+                .get(i)
+                .ok_or(ContractError::FunderIndexOutOfBounds)?;
             if addr == funder {
                 funders.set(i, (addr, amt.saturating_add(fund_amount)));
                 found = true;
@@ -2160,7 +3112,12 @@ impl InvoiceLiquidityContract {
                 / 10_000;
             let freelancer_payout = invoice.amount.saturating_sub(discount_amount);
 
-            token.transfer(&contract_address, &invoice.freelancer, &freelancer_payout);
+            token_safety::transfer_out_strict(
+                &env,
+                &invoice.token,
+                &invoice.freelancer,
+                freelancer_payout,
+            )?;
 
             invoice.status = InvoiceStatus::Funded;
             invoice.funded_at = Some(env.ledger().timestamp().try_into().unwrap());
@@ -2244,7 +3201,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         require_submitter_by_id(&env, &invoice.freelancer, invoice_id)?;
 
@@ -2286,6 +3243,10 @@ impl InvoiceLiquidityContract {
     // ------------------------------------------------------------
     // transfer_lp_position
     /// Access: Current LP only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Funded -> Funded`; signed by the current funder [AUTH-7]; amounts
+    /// unchanged [ACC-3]. Only the completing LP's position moves [NE-8].
     pub fn transfer_lp_position(
         env: Env,
         invoice_id: u64,
@@ -2299,7 +3260,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
         match invoice.status {
             InvoiceStatus::Funded => {}
             InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
@@ -2354,6 +3315,11 @@ impl InvoiceLiquidityContract {
     // cancel_invoice
     // ------------------------------------------------------------
     /// Access: Submitter only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Pending|PartiallyFunded -> Cancelled` (terminal) [ST-5]; freelancer
+    /// only [AUTH-1]; partial funders are refunded exactly what they paid.
+    /// Cumulative fields are kept as history [NE-1].
     pub fn cancel_invoice(env: Env, invoice_id: u64) -> Result<(), ContractError> {
         lock_reentrancy(&env)?;
 
@@ -2367,7 +3333,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         require_submitter_by_id(&env, &invoice.freelancer, invoice_id)?;
 
@@ -2378,8 +3344,6 @@ impl InvoiceLiquidityContract {
                 // CEI: update state before external token transfers
                 invoice.status = InvoiceStatus::Cancelled;
                 save_invoice(&env, &invoice);
-                let token = token_client(&env, &invoice.token);
-                let contract_address = env.current_contract_address();
                 for i in 0..funders.len() {
                     let (funder_addr, fund_amt) = funders.get(i).unwrap();
                     let fund_discount = fund_amt
@@ -2387,7 +3351,13 @@ impl InvoiceLiquidityContract {
                         .unwrap_or(0)
                         / 10_000;
                     let refund = fund_amt.saturating_sub(fund_discount);
-                    token.transfer(&contract_address, &funder_addr, &refund);
+                    token_safety::pay_or_escrow(
+                        &env,
+                        &invoice.token,
+                        &funder_addr,
+                        refund,
+                        invoice_id,
+                    )?;
                 }
             }
             InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
@@ -2420,6 +3390,10 @@ impl InvoiceLiquidityContract {
     // expire_invoice
     // ------------------------------------------------------------
     /// Access: Anyone
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Pending -> Expired` (terminal) once `now > due_date`; permissionless
+    /// but state-gated, and never applies to a funded invoice [ST-4].
     pub fn expire_invoice(env: Env, invoice_id: u64) -> Result<(), ContractError> {
         if is_paused(&env) {
             return Err(ContractError::ContractPaused);
@@ -2429,7 +3403,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         if env.ledger().timestamp() <= u64::from(invoice.due_date) {
             return Err(ContractError::NotYetDefaulted);
@@ -2465,6 +3439,12 @@ impl InvoiceLiquidityContract {
     // mark_paid (USES invoice.token)
     // ------------------------------------------------------------
     /// Access: Payer only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Funded -> Funded|Paid`; payer only [AUTH-3]; `amount_paid` never
+    /// exceeds `amount` [ACC-2]; settlement (status `Paid`, LP payouts
+    /// bounded by `amount - fee`, distribution accrual) happens exactly once
+    /// [SET-1][SET-3] and is reverted atomically on any failure [RB-2].
     pub fn mark_paid(env: Env, invoice_id: u64, amount: i128) -> Result<(), ContractError> {
         lock_reentrancy(&env)?;
 
@@ -2507,6 +3487,14 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::NotFunded);
         }
 
+        // Issue #841: hoist the primary-funder lookup above all state writes
+        // and external transfers so the typed error path fires before any side
+        // effect, not after. The invariant (funders is non-empty, checked
+        // above) makes the .ok_or branch unreachable under normal execution.
+        let (primary_lp, primary_lp_funded) = funders
+            .get(0)
+            .ok_or(ContractError::FunderIndexOutOfBounds)?;
+
         let token = token_client(&env, &invoice.token);
         let contract_address = env.current_contract_address();
 
@@ -2524,6 +3512,9 @@ impl InvoiceLiquidityContract {
             .amount_paid
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
+
+        // Issue #1072: typed error for a frozen payer.
+        token_safety::require_authorized(&env, &invoice.token, &invoice.payer)?;
 
         // Payer sends partial/full amount to the contract
         token.transfer(&invoice.payer, &contract_address, &normalized_amount);
@@ -2556,21 +3547,20 @@ impl InvoiceLiquidityContract {
         let protocol_fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
 
         if protocol_fee > 0 {
-            let admin: Address = env
-                .storage()
-                .instance()
-                .get(&crate::storage::DataKey::Admin)
-                .unwrap();
-            token.transfer(&contract_address, &admin, &protocol_fee);
+            // Issue #1167: the fee recipient is the admin; resolve it through
+            // the checked helper so a missing Admin key returns `Unauthorized`
+            // instead of trapping mid-settlement.
+            let admin: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+            // Issue #1072: a frozen fee recipient must not block settlement.
+            token_safety::pay_or_escrow(&env, &invoice.token, &admin, protocol_fee, invoice_id)?;
         }
 
         let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
 
-        // Legacy compatibility: use first LP for event emission
-        let primary_lp = funders.get(0).unwrap().0.clone();
-
-        // Total amount funded by primary LP
-        let primary_lp_funded = funders.get(0).unwrap().1;
+        // primary_lp / primary_lp_funded were hoisted above the state
+        // writes at the top of this function (Issue #841). The clone here
+        // preserves the previous ownership shape.
+        let primary_lp = primary_lp.clone();
 
         // LP payout after settlement distribution. A genuine multiplication
         // overflow here must surface as an error, not silently collapse to a
@@ -2598,14 +3588,26 @@ impl InvoiceLiquidityContract {
         save_invoice(&env, &invoice);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        // Distribute proportionally to funders
+        // Distribute proportionally to funders. Loop bound is 0..funders.len()
+        // so the .ok_or branch is unreachable under normal execution; the
+        // typed error only fires if the underlying invariant is broken,
+        // in which case the Soroban runtime reverts this entire invocation
+        // and rolls back the preceding save_invoice.
         for i in 0..funders.len() {
-            let (funder_addr, fund_amt) = funders.get(i).unwrap();
+            let (funder_addr, fund_amt) = funders
+                .get(i)
+                .ok_or(ContractError::FunderIndexOutOfBounds)?;
             let funder_share =
                 distribute_amount.checked_mul(fund_amt).unwrap_or(0) / invoice.amount;
-            if funder_share > 0 {
-                token.transfer(&contract_address, &funder_addr, &funder_share);
-            }
+            // Issue #1072: one frozen funder must not block the payer or the
+            // other funders; their share is escrowed instead.
+            token_safety::pay_or_escrow(
+                &env,
+                &invoice.token,
+                &funder_addr,
+                funder_share,
+                invoice_id,
+            )?;
         }
 
         // Increment total paid counter
@@ -2652,12 +3654,16 @@ impl InvoiceLiquidityContract {
     // claim_yield
     // ----------------------------------------------------------------
     /// Access: LP only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// Read-only: non-zero only for a fully funded and fully paid invoice
+    /// [SET-4]; signed by the current funder [AUTH-7]; moves no funds [NE-6].
     pub fn claim_yield(env: Env, invoice_id: u64) -> Result<i128, ContractError> {
         if !invoice_exists(&env, invoice_id) {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let invoice = load_invoice(&env, invoice_id);
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         // Only the funder can query their own yield
         if let Some(ref funder) = invoice.funder {
@@ -2690,6 +3696,14 @@ impl InvoiceLiquidityContract {
     // claim_default
     // ----------------------------------------------------------------
     /// Access: LP only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Funded -> Defaulted` at/after `due_date`; caller must be a recorded
+    /// funder [AUTH-6]. Refunds and the insurance claim happen at most once
+    /// [SET-2]; a failing refund reverts the default and leaves the pool
+    /// untouched, a failing insurance claim is tolerated [RB-3]. Refunds are
+    /// paid from ILN's pooled balance [NE-2]; partial payments are not
+    /// returned [NE-3].
     pub fn claim_default(env: Env, funder: Address, invoice_id: u64) -> Result<(), ContractError> {
         lock_reentrancy(&env)?;
 
@@ -2704,7 +3718,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         let funders = get_invoice_funders(&env, invoice_id);
         let mut is_funder = false;
@@ -2737,8 +3751,6 @@ impl InvoiceLiquidityContract {
             InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
         }
 
-        let token = token_client(&env, &invoice.token);
-        let contract_address = env.current_contract_address();
 
         // CEI: update state before external token transfers
         invoice.status = InvoiceStatus::Defaulted;
@@ -2754,7 +3766,7 @@ impl InvoiceLiquidityContract {
                 .unwrap_or(0)
                 / 10_000;
             let refund = fund_amt.saturating_sub(fund_discount);
-            token.transfer(&contract_address, &funder_addr, &refund);
+            token_safety::pay_or_escrow(&env, &invoice.token, &funder_addr, refund, invoice_id)?;
             total_refunded = total_refunded.saturating_add(refund);
         }
 
@@ -2843,6 +3855,10 @@ impl InvoiceLiquidityContract {
     /// * `invoice_id`    – the defaulted invoice
     /// * `evidence_hash` – SHA-256 hash of off-chain evidence provided by the payer
     /// Access: Payer only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Defaulted -> Appealed`, at most once per invoice; payer only
+    /// [AUTH-4]; no funds move.
     pub fn appeal_default(
         env: Env,
         invoice_id: u64,
@@ -2856,7 +3872,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         // Only the payer may appeal.
         require_payer_by_id(&env, invoice_id)?;
@@ -2924,6 +3940,10 @@ impl InvoiceLiquidityContract {
     ///   can still collect principal they were already refunded. The key effect is reputation repair.
     /// * `upheld=false` → reject the appeal; invoice remains Defaulted (status reverts from Appealed).
     /// Access: Admin only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Appealed -> Defaulted` either way; admin only [AUTH-5]; reputation
+    /// only, no funds move; the default cannot be re-claimed [SET-2].
     pub fn resolve_appeal(env: Env, invoice_id: u64, upheld: bool) -> Result<(), ContractError> {
         require_admin(&env)?;
         record_admin_action(&env, "resolve_appeal");
@@ -2932,7 +3952,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         if invoice.status != InvoiceStatus::Appealed {
             return Err(ContractError::NotDefaulted);
@@ -2988,6 +4008,10 @@ impl InvoiceLiquidityContract {
     /// * `invoice_id`  – the invoice to dispute
     /// * `reason_hash` – SHA-256 hash of off-chain dispute evidence
     /// Access: Payer only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Pending|PartiallyFunded|Funded -> Disputed`, at most once per
+    /// invoice; payer only [AUTH-4].
     pub fn dispute_invoice(
         env: Env,
         invoice_id: u64,
@@ -3001,7 +4025,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         // Only the payer may dispute.
         require_payer_by_id(&env, invoice_id)?;
@@ -3060,6 +4084,11 @@ impl InvoiceLiquidityContract {
     /// * `resolution_hash` – Optional hash of resolution details
     /// * `resolution`      – Ruling: 1 = Upheld (Payer right), 2 = Rejected (Freelancer right)
     /// Access: Admin only
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// `Disputed -> Cancelled` (1) with refunds, or back to the status implied
+    /// by `amount_funded` (2) [ACC-5]; admin only [AUTH-5]. An insufficient
+    /// balance for the refunds reverts the whole resolution [RB-3][NE-2].
     pub fn resolve_dispute(
         env: Env,
         invoice_id: u64,
@@ -3076,7 +4105,7 @@ impl InvoiceLiquidityContract {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         if invoice.status != InvoiceStatus::Disputed {
             return Err(ContractError::NotDisputed);
@@ -3089,27 +4118,43 @@ impl InvoiceLiquidityContract {
                 invoice.status = InvoiceStatus::Cancelled;
                 save_invoice(&env, &invoice);
 
-                let token = token_client(&env, &invoice.token);
-                let contract_address = env.current_contract_address();
 
-                // Refund LPs if it was funded.
+                // Refund LPs if it was funded. Loop bound is 0..funders.len()
+                // so the .ok_or branch is unreachable under normal execution;
+                // the typed error only fires if the underlying invariant is
+                // broken, in which case the Soroban runtime reverts this
+                // invocation and rolls back the preceding save_invoice.
                 let funders = get_invoice_funders(&env, invoice_id);
                 if !funders.is_empty() {
                     for i in 0..funders.len() {
-                        let (funder_addr, fund_amt) = funders.get(i).unwrap();
+                        let (funder_addr, fund_amt) = funders
+                            .get(i)
+                            .ok_or(ContractError::FunderIndexOutOfBounds)?;
                         let fund_discount = fund_amt
                             .checked_mul(discount_rate_as_i128(invoice.discount_rate))
                             .unwrap_or(0)
                             / 10_000;
                         let refund = fund_amt.saturating_sub(fund_discount);
-                        token.transfer(&contract_address, &funder_addr, &refund);
+                        token_safety::pay_or_escrow(
+                            &env,
+                            &invoice.token,
+                            &funder_addr,
+                            refund,
+                            invoice_id,
+                        )?;
                     }
                 }
 
                 // Refund payer if a partial payment was made.
                 if invoice.amount_paid > 0 {
                     let refund_amount = invoice.amount_paid;
-                    token.transfer(&contract_address, &invoice.payer, &refund_amount);
+                    token_safety::pay_or_escrow(
+                        &env,
+                        &invoice.token,
+                        &invoice.payer,
+                        refund_amount,
+                        invoice_id,
+                    )?;
 
                     env.events().publish(
                         (
@@ -3164,12 +4209,16 @@ impl InvoiceLiquidityContract {
     ///
     /// * `invoice_id` – the invoice to auto-resolve
     /// Access: Anyone
+    ///
+    /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
+    /// Same as `resolve_dispute(2)` after `dispute_timeout_ledgers`;
+    /// permissionless but time-gated [ACC-5].
     pub fn auto_resolve_dispute(env: Env, invoice_id: u64) -> Result<(), ContractError> {
         if !invoice_exists(&env, invoice_id) {
             return Err(ContractError::InvoiceNotFound);
         }
 
-        let mut invoice = load_invoice(&env, invoice_id);
+        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
         if invoice.status != InvoiceStatus::Disputed {
             return Err(ContractError::NotDisputed);
@@ -3221,7 +4270,10 @@ impl InvoiceLiquidityContract {
     // ================================================================
 
     #[allow(clippy::too_many_arguments)]
-    pub fn update_config(
+    /// `update_config` contract entry point.
+///
+/// Access: Anyone
+pub fn update_config(
         env: Env,
         caller: Address,
         high_rep_threshold: u32,
@@ -3234,6 +4286,7 @@ impl InvoiceLiquidityContract {
         usdc_sac_address: Address,
         eurc_sac_address: Address,
     ) -> Result<(), ContractError> {
+        check_rate_limit(&env, "update_config", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
         crate::config::update_config(
             &env,
             &caller,
@@ -3247,10 +4300,19 @@ impl InvoiceLiquidityContract {
             usdc_sac_address,
             eurc_sac_address,
         )
-        .map_err(|_| ContractError::Unauthorized)
+        .map_err(|e| match e {
+            crate::config::ConfigError::Unauthorized => ContractError::Unauthorized,
+            crate::config::ConfigError::InvalidBonusBps => ContractError::InvalidAmount,
+            crate::config::ConfigError::InvalidMinDiscountRate => ContractError::InvalidDiscountRate,
+            crate::config::ConfigError::InvalidDecayRate => ContractError::InvalidDecayRate,
+            crate::config::ConfigError::InvalidRepThreshold => ContractError::InvalidRepThreshold,
+        })
     }
 
-    pub fn get_config(env: Env) -> Result<Config, ContractError> {
+    /// `get_config` contract entry point.
+///
+/// Access: Anyone
+pub fn get_config(env: Env) -> Result<Config, ContractError> {
         crate::storage::get_config(&env).ok_or(ContractError::Unauthorized)
     }
     // payer_score
@@ -3297,9 +4359,20 @@ impl InvoiceLiquidityContract {
         get_min_payer_reputation(&env)
     }
 
-    /// Update the minimum payer reputation threshold.
-    /// Access: Admin only
-    pub fn set_min_payer_reputation(env: Env, value: u32) -> Result<(), ContractError> {
+/// Update the minimum payer reputation threshold.
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `value` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_min_payer_reputation(env: Env, value: u32) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(
             &env,
@@ -3336,13 +4409,26 @@ impl InvoiceLiquidityContract {
         get_max_invoice_amount(&env)
     }
 
-    /// Update the maximum single-invoice amount. Intended to be raised over
-    /// time via governance as a staged mainnet rollout progresses.
-    /// Access: Admin only (routed through governance once `admin` is set to
-    /// the governance contract's address — see `iln_governance`).
-    pub fn set_max_invoice_amount(env: Env, value: i128) -> Result<(), ContractError> {
+/// Update the maximum single-invoice amount. Intended to be raised over
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `value` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_max_invoice_amount(env: Env, value: i128) -> Result<(), ContractError> {
         require_admin(&env)?;
-        check_rate_limit(&env, "set_max_invoice_amount", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
+        check_rate_limit(
+            &env,
+            "set_max_invoice_amount",
+            ECONOMIC_PARAM_COOLDOWN_LEDGERS,
+        )?;
         let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
         let old_value = get_max_invoice_amount(&env);
         set_max_invoice_amount(&env, value);
@@ -3369,19 +4455,31 @@ impl InvoiceLiquidityContract {
         get_token_volume_cap(&env, &token)
     }
 
-    /// Update the cumulative funded-volume cap for `token`. Intended to be
-    /// raised over time via governance as a staged mainnet rollout
-    /// progresses — checked against the same cumulative counter used for
-    /// `get_contract_stats` reporting.
-    /// Access: Admin only (routed through governance once `admin` is set to
-    /// the governance contract's address — see `iln_governance`).
-    pub fn set_token_volume_cap(
+/// Update the cumulative funded-volume cap for `token`. Intended to be
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `token` — see signature
+/// * `value` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `Unauthorized` if caller is not admin; plus validation errors
+///
+/// Access: Admin only
+pub fn set_token_volume_cap(
         env: Env,
         token: Address,
         value: i128,
     ) -> Result<(), ContractError> {
         require_admin(&env)?;
-        check_rate_limit(&env, "set_token_volume_cap", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
+        check_rate_limit(
+            &env,
+            "set_token_volume_cap",
+            ECONOMIC_PARAM_COOLDOWN_LEDGERS,
+        )?;
         let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
         let old_value = get_token_volume_cap(&env, &token);
         set_token_volume_cap(&env, &token, value);
@@ -3435,7 +4533,7 @@ impl InvoiceLiquidityContract {
         if !invoice_exists(&env, invoice_id) {
             return Err(ContractError::InvoiceNotFound);
         }
-        Ok(load_invoice(&env, invoice_id))
+        try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)
     }
 
     /// Access: Anyone
@@ -3446,41 +4544,20 @@ impl InvoiceLiquidityContract {
     // ----------------------------------------------------------------
     // query_nft_metadata
     // ----------------------------------------------------------------
-    /// Get NFT metadata for an invoice
-    ///
-    /// Returns complete NFT metadata including invoice ID, amount, due date,
-    /// discount rate, token address, current owner, and mint timestamp.
-    ///
-    /// # Arguments
-    /// * `env` - Soroban environment
-    /// * `invoice_id` - The invoice ID
-    ///
-    /// # Returns
-    /// Option containing the NFT metadata if the NFT exists, None otherwise
-    ///
-    /// # Access
-    /// Anyone
-    pub fn query_nft_metadata(env: Env, invoice_id: u64) -> Option<crate::nft::InvoiceNftMetadata> {
+/// Get NFT metadata for an invoice
+///
+/// Access: Anyone
+pub fn query_nft_metadata(env: Env, invoice_id: u64) -> Option<crate::nft::InvoiceNftMetadata> {
         crate::nft::query_nft_metadata(env, invoice_id)
     }
 
     // ----------------------------------------------------------------
     // query_nft_owner
     // ----------------------------------------------------------------
-    /// Get the owner of an invoice NFT
-    ///
-    /// Returns the current owner address of the NFT representing the invoice.
-    ///
-    /// # Arguments
-    /// * `env` - Soroban environment
-    /// * `invoice_id` - The invoice ID
-    ///
-    /// # Returns
-    /// Option containing the owner address if the NFT exists, None otherwise
-    ///
-    /// # Access
-    /// Anyone
-    pub fn query_nft_owner(env: Env, invoice_id: u64) -> Option<Address> {
+/// Get the owner of an invoice NFT
+///
+/// Access: Anyone
+pub fn query_nft_owner(env: Env, invoice_id: u64) -> Option<Address> {
         crate::nft::query_nft_owner(env, invoice_id)
     }
 }
@@ -3491,6 +4568,25 @@ impl InvoiceLiquidityContract {
 
 fn token_client<'a>(env: &'a Env, token: &Address) -> TokenClient<'a> {
     TokenClient::new(env, token)
+}
+
+/// Issue #1160: every fee-setting path (direct admin, governance via
+/// `update_fee_rate` / `update_fee_tiers`, multisig) shares this bound.
+fn validate_fee_rate(rate: u32) -> Result<(), ContractError> {
+    if rate > MAX_PROTOCOL_FEE_BPS {
+        return Err(ContractError::InvalidFeeRate);
+    }
+    Ok(())
+}
+
+/// Issue #1160: the stored maximum discount gates `update_invoice` and
+/// batch submission, so it must not exceed the hard cap `submit_invoice`
+/// already enforces; a discount above 100% makes funding cost negative.
+fn validate_max_discount(rate: u32) -> Result<(), ContractError> {
+    if rate > MAX_DISCOUNT_RATE {
+        return Err(ContractError::InvalidDiscountRate);
+    }
+    Ok(())
 }
 
 fn discount_rate_as_i128(rate: u32) -> i128 {
@@ -3553,16 +4649,27 @@ fn normalize_eurc_amount(amount: i128) -> i128 {
     amount
 }
 
-fn validate_invoice_terms(
-    env: &Env,
-    amount: i128,
-    due_date: u64,
-    discount_rate: u32,
-) -> Result<(), ContractError> {
-    // Backward-compatible fallback (no token context).  Uses the minimum for a
-    // 6-decimal token (USDC).  New call-sites should prefer
-    // `validate_invoice_terms_with_token` so the check is token-aware.
-    validate_invoice_terms_for_min(env, amount, 1_000_000, due_date, discount_rate)
+/// Referral accounting (audited; see docs/referral-audit.md).
+///
+/// The *only* writer of `DataKey::ReferralCount`. It is called exactly once per
+/// successfully created invoice, from `submit_invoice` and
+/// `submit_invoices_batch`, after every validation has passed. There is no
+/// entry point that sets, edits, decrements or resets a count, and the
+/// `referral_code` stored on an invoice is immutable after submission.
+///
+/// `ReferralCode::None` is a no-op. The increment is checked and fails closed
+/// with `ArithmeticOverflow` (practically unreachable for a `u64`) instead of
+/// wrapping or trapping.
+fn record_referral(env: &Env, referral_code: &ReferralCode) -> Result<(), ContractError> {
+    if let ReferralCode::Present(code) = referral_code {
+        let key = crate::storage::DataKey::ReferralCount(code.clone());
+        let current: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+        let next = current
+            .checked_add(1)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        env.storage().persistent().set(&key, &next);
+    }
+    Ok(())
 }
 
 /// Validate invoice terms using the decimal precision stored for `token`.
@@ -3571,8 +4678,13 @@ fn validate_invoice_terms(
 /// - 6-decimal token (USDC): minimum = 1_000_000  (= 1 USDC)
 /// - 7-decimal token (XLM):  minimum = 10_000_000 (= 1 XLM)
 ///
-/// Falls back to the 6-decimal floor when no decimals are registered for the
-/// token (i.e. a token added via legacy code paths before Issue #23).
+/// Fails with `TokenDecimalsNotConfigured` when no decimals are registered
+/// for the token. This previously fell back silently to 6 (Issue #1070).
+///
+/// Issue #1051: this is the *only* amount-floor entry point. The former
+/// decimals-blind `validate_invoice_terms` helper (which used a hardcoded
+/// 6-decimal floor) was removed so no call-site can compare amounts against an
+/// assumed scale.
 fn validate_invoice_terms_with_token(
     env: &Env,
     amount: i128,
@@ -3580,11 +4692,7 @@ fn validate_invoice_terms_with_token(
     discount_rate: u32,
     token: &Address,
 ) -> Result<(), ContractError> {
-    let decimals: u32 = env
-        .storage()
-        .persistent()
-        .get(&crate::storage::DataKey::TokenDecimals(token.clone()))
-        .unwrap_or(6);
+    let decimals = token_safety::registered_token_decimals(env, token)?;
 
     let min_amount: i128 = ten_pow(decimals);
     validate_invoice_terms_for_min(env, amount, min_amount, due_date, discount_rate)
@@ -3634,6 +4742,88 @@ fn validate_invoice_terms_for_min(
     Ok(())
 }
 
+// ----------------------------------------------------------------
+// FEE-TIER / SETTLEMENT-ROUNDING INVARIANTS (Issue #1179)
+//
+// `mark_paid` splits the settled amount into a protocol fee (to the admin)
+// and a distribution (to the funding LPs). See docs/fee-tier-settlement.md
+// for the verified behavior and the residual risk.
+//
+// INV-FEE1: `effective_fee_rate` uses the tier table whenever it is
+//   non-empty and falls back to the flat `FeeRate` only when empty; the flat
+//   rate is not a floor once any tier exists.
+// INV-FEE2: the selected tier is the last entry in *storage order* whose
+//   `min_amount <= invoice_amount` — not the greatest threshold.
+//   `update_fee_tiers` does not sort the table.
+// INV-FEE3: if no tier's `min_amount` is <= the amount, the effective rate is
+//   0 (no fee); the lowest bracket's rate is not used as a minimum.
+// INV-FEE4: the tier table is bounded by `MAX_FEE_TIERS` (20);
+//   `update_fee_tiers` rejects a larger table with `TooManyFeeTiers`.
+// INV-FEE5: `protocol_fee = floor(amount * rate / 10_000)`; for rate <= 10_000
+//   the fee never exceeds the amount and `distribute = amount - fee >= 0`.
+// INV-FEE6: with a single funder holding the whole amount,
+//   `protocol_fee + funder_share == amount` exactly (contract balance
+//   unchanged by settlement).
+// INV-FEE7: the fee division truncates down; the discarded remainder is a
+//   sub-unit amount, never rounded up.
+// INV-FEE8: each `funder_share = floor(distribute * fund_amount / amount)`
+//   truncates down too; `sum(shares) <= distribute`, and the difference
+//   (dust, in `[0, N)`) stays in the contract — not redistributed, no sweep.
+//
+// Verified by tests_fee_tiers_rounding.rs. Residual risk (no on-chain fee
+// ceiling, unsorted/unvalidated tables, silent overflow→0) is enumerated in
+// the doc, not covered here.
+// ----------------------------------------------------------------
+// ----------------------------------------------------------------
+// FAILED-TRANSFER / PAYOUT ROLLBACK INVARIANTS (Issue #1178)
+//
+// A failed token transfer on a funded payout path must leave no trace.
+// See docs/failed-transfer-rollback.md for the path table and evidence.
+//
+// INV-FT1: Every funded payout (freelancer advance in `fund_invoice`,
+//   funder/protocol-fee distributions in `mark_paid`, refunds in
+//   `cancel_invoice`, `claim_default` and `resolve_dispute`, and the escrow
+//   release in `claim_pending_payout`) routes through token_safety's
+//   `transfer_out_strict` / `pay_or_escrow` / `claim_pending`.
+// INV-FT2: Those entry points follow Checks-Effects-Interactions: the
+//   terminal status / accounting write and `save_invoice` happen *before*
+//   the external transfer loop (see the `// CEI:` markers), and
+//   `claim_pending` clears the escrow before its transfer. On a trap the
+//   Soroban host rolls the whole invocation back, so the pre-transfer writes
+//   are undone together with the failed transfer — never left half-applied.
+// INV-FT3: A frozen *recipient* is escrowed (no transfer, no failure); a
+//   frozen *initiator* is rejected earlier with `AccountFrozen`. Neither
+//   path is a failed-transfer rollback.
+// INV-FT4: `ensure_spendable` may reject a payout with the typed
+//   `InsufficientContractBalance` before any token call; that is a checked
+//   error path, distinct from a token that traps mid-transfer.
+//
+// Verified by tests_failed_payout_rollback.rs (VF-1..VF-7 in the doc).
+// Residual risk (non-trapping misbehaving tokens; intentional `try_*`
+// graceful degradations) is enumerated in the doc, not covered here.
+// ----------------------------------------------------------------
+// ----------------------------------------------------------------
+// APPROVED-TOKEN ALLOWLIST INVARIANTS (Issue #1176)
+//
+// Single source of truth for "is this token usable". See
+// docs/token-allowlist-invariants.md for the full audit.
+//
+// INV-AL1: resolution order is (1) an explicit `DataKey::ApprovedToken`
+//   flag, which is authoritative once written, then (2) the Config-wired
+//   bootstrap tokens, then (3) false. Because the explicit flag wins, a
+//   `false` written by `remove_token` never falls through to re-approve a
+//   core token.
+// INV-AL2: every gate returns `ContractError::Unauthorized` for an
+//   unapproved token, and (on submission paths) does so *before* decimals
+//   or amount validation, so the error is always `Unauthorized`.
+// INV-AL3: the gate is applied at submission (`submit_invoice`,
+//   `submit_invoices_batch`, `convert_invoice_token` target,
+//   `correct_token_decimals`) and at funding (`fund_invoice`, Issue #19).
+//   `mark_paid` / settlement is deliberately NOT gated, so committed
+//   principal in a token removed mid-flight can still be repaid.
+// INV-AL4: `add_token` (re)approves; `remove_token` sets the explicit flag
+//   to false and prunes `TokenList` but leaves `TokenDecimals` intact.
+// ----------------------------------------------------------------
 fn is_approved_token(env: &Env, token: &Address) -> bool {
     // The explicit allowlist flag is authoritative once set — `initialize()`
     // sets it `true` for the three core tokens (USDC/EURC/XLM) and
@@ -3711,20 +4901,50 @@ fn notify_distribution_settlement(
 pub(crate) mod test;
 // Issue #124 / #641 / #639: multisig admin module + error-path coverage
 // (AlreadySigned / ProposalExpired / ThresholdNotReached).
-mod tests_multisig_admin;
 mod tests_insurance_integration;
 mod tests_lifecycle_integration;
 mod tests_min_invoice_amount;
+mod tests_multisig_admin;
 mod tests_new_features;
 mod tests_oracle_registry;
 mod tests_storage;
 mod tests_storage_layout;
 // Issue #MEV-1: resolve_fund_queue maturity delay
 mod tests_mev_mitigation;
+// Issue #1012: archival/retention tests for fund-queue state (Issues
+// #1011/#1013/#1014/#1015)
+mod tests_queue_archival;
+// Issue #1018: property tests generalizing #1012's renewal/archival
+// scenarios across arbitrary join-spacing sequences
+mod tests_queue_renewal_proptest;
+// Issue #1017: resolve_fund_queue must not finalize a queue's unresolved
+// economic state once the invoice has already been cancelled/expired/etc.
+mod tests_queue_status_gate;
+// Issue #76 / #1066: execution-cost benchmarks + absolute WASM/instruction
+// thresholds. Previously present but never registered, so it never ran and
+// had drifted out of sync with the current contract API.
+mod tests_benchmarks;
+// Issue #1067: a trapped resource-limit invocation must roll back
+// atomically (no partial storage writes, no stranded token transfer).
+mod tests_resource_limit_failure;
+// Issue #1178: a failed Soroban token transfer on any funded payout path
+// (freelancer advance, funder distribution, protocol fee, cancel/default
+// refunds, upheld-dispute refunds, escrow release) must roll back the whole
+// invocation — invoice, funder list, volume counter and balances unchanged.
+mod tests_failed_payout_rollback;
+// Issue #1179: the effective-fee-rate selection (flat vs tiered) and the
+// integer-truncation rounding of the settlement split must be pinned:
+// tier walk order, the zero-fee floor below the lowest bracket, fee/share
+// truncation, and the dust retained in the contract.
+mod tests_fee_tiers_rounding;
 // Issue #invoice-count: get_invoice_count underflow safety
 mod tests_invoice_count;
 // Issue #batch-reputation: batch_submit increments invoices_submitted
 mod tests_batch_submit_reputation;
+// Audit: submit_invoices_batch partial-failure / atomicity
+mod tests_batch_atomicity;
+// Audit: top-payer ranking determinism
+mod tests_top_payers;
 // Issue #pause-checks: expire_invoice and appeal_default pause guards
 mod tests_pause_checks;
 // Economic security regression suite (threat-model B0/B1/D1) — declared here
@@ -3735,9 +4955,24 @@ mod tests_economic_security;
 mod tests_lp_priority_queue;
 // Issue #848: ADR-011 reputation cross-contract consistency audit
 mod tests_reputation_state_isolation;
+// Issue: payer reputation history / top-payer ranking vs lifecycle events.
+// Previously ORPHANED (file present but never declared), so it never ran.
+mod tests_reputation_proptest;
 // Issue #849: ADR-004 lazy reputation decay multi-year idle coverage
 mod tests_reputation_decay_long_idle;
 // Issue #850: ADR-007 NFT event emission verification
 mod tests_nft_event_emission;
 // Issue #851: NFT transfer reputation and insurance consistency
 mod tests_nft_transfer_consistency;
+// Issues #914, #915, #916, #918: Configuration parameter bounds validation
+mod tests_config_parameter_bounds;
+// Issues #1070–#1073: token decimals, SAC authorization, frozen accounts, clawback
+mod tests_token_safety;
+// Issue #1025: Benchmark extension cost at maximum depth and queue TTL / pause controls
+mod tests_max_depth_extension;
+// Issue #1027: Focused tests for join-order tie-breaking replacement
+mod tests_tie_breaking;
+// Issue #1160: custody, payout and refund accounting regressions
+mod tests_custody_accounting;
+// Issue #1161: privileged-control (authority matrix) regression suite
+mod tests_authority_matrix;

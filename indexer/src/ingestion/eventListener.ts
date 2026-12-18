@@ -1,6 +1,7 @@
 import { humanizeEvents, xdr } from '@stellar/stellar-sdk';
 import type {
   EventRepository,
+  EventPosition,
   InvoiceRecord,
   IngestedEventRecord,
   ReputationUpdateRecord,
@@ -8,6 +9,7 @@ import type {
   InsurancePoolPremiumRecord,
   InsurancePoolClaimRecord,
 } from '../db/eventRepository.js';
+import type { LedgerReorgDetector, ReorgDivergence } from './reorgDetector.js';
 
 export interface HorizonTransactionRecord {
   hash: string;
@@ -15,6 +17,7 @@ export interface HorizonTransactionRecord {
   created_at: string;
   paging_token: string;
   result_meta_xdr: string;
+  successful?: boolean;
 }
 
 export interface DecodedContractEvent {
@@ -23,6 +26,23 @@ export interface DecodedContractEvent {
   contractEventType: string;
   topics: unknown[];
   data: unknown;
+}
+
+/**
+ * Event shape emitted to live subscribers. Mirrors the WebSocket endpoint's
+ * `IndexedEvent`; kept structural so ingestion does not depend on the API
+ * layer. `id` lets the endpoint suppress duplicate replay overlap.
+ */
+export interface LiveIndexedEvent {
+  id: string;
+  transactionHash: string;
+  eventIndex: number;
+  type: string;
+  address?: string;
+  invoiceId?: number;
+  data: unknown;
+  ledger: number;
+  timestamp: number;
 }
 
 export interface EventListenerOptions {
@@ -34,12 +54,50 @@ export interface EventListenerOptions {
   logger?: Pick<Console, 'info' | 'warn' | 'error'>;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
+  /**
+   * Ledger continuity verification (Issue #863). When present, every ledger
+   * is checked against stored history *before* its transactions are written;
+   * a mismatch latches the detector's halt and ingestion stops persisting.
+   */
+  reorgDetector?: LedgerReorgDetector;
+  /**
+   * Invoked once per detected divergence so the caller can run the shared
+   * rollback-and-replay recovery (Issue #864). Omit to only flag the
+   * divergence — the halt latch stays set until something clears it.
+   */
+  onReorgDetected?: (divergence: ReorgDivergence) => Promise<void>;
+  /**
+   * Rethrow when a transaction cannot be decoded instead of logging and
+   * moving on. Live streaming keeps the default (a poison transaction must
+   * not wedge the stream); historical catch-up and replay set it so a range
+   * is never reported complete with a transaction silently missing.
+   */
+  failOnTransactionError?: boolean;
+  /**
+   * Advance the live stream cursor with each transaction (default true).
+   * Historical catch-up turns this off: it keeps its own range checkpoint,
+   * and moving the live cursor back to a backfilled ledger would make the
+   * stream re-read everything after it.
+   */
+  persistLiveCursor?: boolean;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const LAST_CURSOR_STATE_KEY = 'last_processed_cursor';
 const LAST_LEDGER_STATE_KEY = 'last_processed_ledger';
+
+/**
+ * Control-flow signal: reorg recovery rebuilt state and the SSE stream must
+ * be re-opened from the recovered cursor. Thrown from `processTransaction`,
+ * caught by `start()`; never escapes the ingestion loop.
+ */
+class StreamResyncSignal extends Error {
+  constructor() {
+    super('stream resync after reorg recovery');
+    this.name = 'StreamResyncSignal';
+  }
+}
 
 export class EventListener {
   private readonly repository: EventRepository;
@@ -50,7 +108,19 @@ export class EventListener {
   private readonly logger: Pick<Console, 'info' | 'warn' | 'error'>;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
+  private readonly reorgDetector: LedgerReorgDetector | undefined;
+  private readonly onReorgDetected: ((divergence: ReorgDivergence) => Promise<void>) | undefined;
+  private readonly failOnTransactionError: boolean;
+  private readonly persistLiveCursor: boolean;
   private stopped = false;
+  /**
+   * Set whenever a record was skipped because ingestion was halted for a
+   * reorg: the records that arrived while halted are dropped (replay
+   * rebuilds them), so the stream must reconnect from the recovered cursor
+   * once ingestion resumes rather than continue on a connection that has
+   * already skipped ahead.
+   */
+  private resyncPending = false;
   private activeAbortController: AbortController | null = null;
 
   constructor(options: EventListenerOptions) {
@@ -62,6 +132,10 @@ export class EventListener {
     this.logger = options.logger ?? console;
     this.initialBackoffMs = options.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.reorgDetector = options.reorgDetector;
+    this.onReorgDetected = options.onReorgDetected;
+    this.failOnTransactionError = options.failOnTransactionError ?? false;
+    this.persistLiveCursor = options.persistLiveCursor ?? true;
   }
 
   stop(): void {
@@ -70,6 +144,9 @@ export class EventListener {
   }
 
   async start(): Promise<void> {
+    // Restartable: a lost ingestion lease stops the loop, and the next
+    // leadership grant must resume it from the persisted cursor.
+    this.stopped = false;
     let backoffMs = this.initialBackoffMs;
     let cursor = this.repository.getState(LAST_CURSOR_STATE_KEY) || 'now';
 
@@ -85,6 +162,18 @@ export class EventListener {
       } catch (error) {
         if (this.stopped) {
           break;
+        }
+
+        if (error instanceof StreamResyncSignal) {
+          // Recovery is done and the latch is clear: reconnect immediately
+          // from the recovered cursor so nothing between the last written
+          // record and the chain tip is skipped.
+          backoffMs = this.initialBackoffMs;
+          cursor = this.repository.getState(LAST_CURSOR_STATE_KEY) || cursor;
+          this.logger.info(
+            `indexer ingestion resuming at cursor ${cursor} after reorg recovery`
+          );
+          continue;
         }
 
         const message = error instanceof Error ? error.message : String(error);
@@ -166,62 +255,233 @@ export class EventListener {
    * Decode, persist, and checkpoint a single Horizon transaction record.
    * Public so the replay runner can re-process historical transactions with
    * identical semantics to live ingestion (idempotent upserts).
+   *
+   * When a reorg detector is attached, the record's ledger is verified
+   * against stored history first (Issue #863): a divergence is logged as
+   * `ReorgDetected`, flagged in `indexer_state`, and handed to
+   * `onReorgDetected` for rollback-and-replay (Issue #864) instead of being
+   * written on top of the now-invalid chain.
    */
   async processTransaction(record: HorizonTransactionRecord): Promise<void> {
-    let processedSuccessfully = false;
+    // Fast path: another process/rotation already flagged this divergence.
+    if (this.reorgDetector?.isHalted()) {
+      this.resyncPending = true;
+      return;
+    }
 
-    try {
-      const decodedEvents = this.decodeTransactionEvents(record).filter(
-        (event) => event.contractId === this.contractAddress
-      );
-
-      for (let index = 0; index < decodedEvents.length; index += 1) {
-        const event = decodedEvents[index];
-        const payload = toRecordPayload(normalizeJsonValue(event.data));
-        const invoiceId = coerceNullableNumber(payload.invoice_id);
-        const existingInvoice = invoiceId === null ? undefined : this.repository.getInvoice(invoiceId);
-        const processed = normalizeProcessedEvent(event, record, index, existingInvoice, payload);
-
-        // Upsert the parent invoice row BEFORE the child event row so the
-        // events.invoice_id -> invoices(id) foreign key holds when foreign
-        // keys are enforced (production enables them via getDb()).
-        if (processed.invoiceRow) {
-          this.repository.upsertInvoice(processed.invoiceRow);
-        }
-
-        if (processed.reputationUpdateRow) {
-          this.repository.insertReputationUpdate(processed.reputationUpdateRow);
-        }
-
-        if (processed.insuranceEnrollmentRow) {
-          this.repository.insertInsuranceEnrollment(processed.insuranceEnrollmentRow);
-        }
-
-        if (processed.insurancePremiumRow) {
-          this.repository.insertInsurancePremium(processed.insurancePremiumRow);
-        }
-
-        if (processed.insuranceClaimRow) {
-          this.repository.insertInsuranceClaim(processed.insuranceClaimRow);
-        }
-
-        this.repository.insertEvent(processed.rawEvent);
-
-        this.logger.info(
-          `processed ${processed.rawEvent.contract_event_type ?? processed.rawEvent.event_type} at ledger ${processed.rawEvent.ledger} (tx ${record.hash})`
-        );
+    if (this.reorgDetector) {
+      const divergence = await this.reorgDetector.observe(record.ledger);
+      if (divergence) {
+        // Marked before recovery so the first successfully-written record
+        // after recovery reopens the stream from the rebuilt cursor.
+        this.resyncPending = true;
+        await this.handleReorg(divergence);
+        return;
       }
+      // The header read above is an await point: recovery may have latched
+      // the halt in the meantime (concurrent consistency-job run).
+      if (this.reorgDetector.isHalted()) {
+        this.resyncPending = true;
+        return;
+      }
+    }
 
-      processedSuccessfully = true;
+    let decodedEvents: DecodedContractEvent[];
+    try {
+      decodedEvents =
+        record.successful === false
+          ? []
+          : this.decodeTransactionEvents(record).filter(
+              (event) => event.contractId === this.contractAddress
+            );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.logger.error(`failed to process transaction ${record.hash}: ${message}`);
+      if (this.failOnTransactionError) {
+        throw error instanceof Error ? error : new Error(message);
+      }
+      return;
     }
 
-    if (processedSuccessfully) {
-      this.repository.setState(LAST_CURSOR_STATE_KEY, record.paging_token);
-      this.repository.setState(LAST_LEDGER_STATE_KEY, String(record.ledger));
+    // Every row derived from this transaction and the cursor that covers it
+    // commit together: a crash or database error between them can never
+    // leave rows without a cursor or a cursor without rows. Persistence
+    // errors always propagate — the stream reconnects from the last
+    // committed cursor (live) or the range is reported failed (replay).
+    this.atomically(() => {
+      for (let index = 0; index < decodedEvents.length; index += 1) {
+        this.persistEvent(decodedEvents[index]!, record, index);
+      }
+      if (this.persistLiveCursor) {
+        this.advanceLiveCursor(record);
+      }
+    });
+
+    // Records skipped while halted were dropped from this connection;
+    // recovery re-derived them, so reopen the stream from the checkpoint
+    // rather than trusting a connection that skipped ahead. Gated on
+    // owning recovery: replay runs the same code without a recovery hook
+    // and must not be interrupted mid-replay.
+    if (this.resyncPending && this.onReorgDetected) {
+      this.resyncPending = false;
+      throw new StreamResyncSignal();
     }
+  }
+
+  private atomically(fn: () => void): void {
+    if (this.repository.transaction) {
+      this.repository.transaction(fn);
+    } else {
+      fn();
+    }
+  }
+
+  private persistEvent(
+    event: DecodedContractEvent,
+    record: HorizonTransactionRecord,
+    index: number
+  ): void {
+    const payload = toRecordPayload(normalizeJsonValue(event.data));
+    const invoiceId = coerceNullableNumber(payload.invoice_id);
+    const existingInvoice = invoiceId === null ? undefined : this.repository.getInvoice(invoiceId);
+    const processed = normalizeProcessedEvent(event, record, index, existingInvoice, payload);
+
+    // Historical catch-up and overlapping replays can deliver an event
+    // *older* than ones already stored for the same invoice. Upserting its
+    // row would roll the invoice back in time, so store the event and then
+    // re-derive the invoice from its full history in chain order instead.
+    const position: EventPosition = {
+      ledger: record.ledger,
+      transaction_paging_token: record.paging_token,
+      event_index: index,
+    };
+    const outOfOrder =
+      processed.invoiceRow !== undefined &&
+      this.repository.hasLaterInvoiceEvent?.(processed.invoiceRow.id, position) === true;
+
+    // Upsert the parent invoice row BEFORE the child event row so the
+    // events.invoice_id -> invoices(id) foreign key holds when foreign
+    // keys are enforced (production enables them via getDb()). An
+    // out-of-order event's invoice row already exists (later events
+    // reference it), so it is re-derived after the insert instead.
+    if (processed.invoiceRow && !outOfOrder) {
+      this.repository.upsertInvoice(processed.invoiceRow);
+    }
+
+    if (processed.reputationUpdateRow) {
+      this.repository.insertReputationUpdate(processed.reputationUpdateRow);
+    }
+
+    if (processed.insuranceEnrollmentRow) {
+      this.repository.insertInsuranceEnrollment(processed.insuranceEnrollmentRow);
+    }
+
+    if (processed.insurancePremiumRow) {
+      this.repository.insertInsurancePremium(processed.insurancePremiumRow);
+    }
+
+    if (processed.insuranceClaimRow) {
+      this.repository.insertInsuranceClaim(processed.insuranceClaimRow);
+    }
+
+    this.repository.insertEvent(processed.rawEvent);
+
+    if (processed.invoiceRow && outOfOrder) {
+      const rebuilt = this.rebuildInvoiceFromHistory(processed.invoiceRow.id);
+      if (rebuilt) {
+        this.repository.upsertInvoice(rebuilt);
+      }
+    }
+
+    this.logger.info(
+      `processed ${processed.rawEvent.contract_event_type ?? processed.rawEvent.event_type} at ledger ${processed.rawEvent.ledger} (tx ${record.hash})`
+    );
+  }
+
+  /**
+   * Fold every stored event of an invoice, oldest first, through the same
+   * normalization live ingestion uses. The stored event timestamp stands in
+   * for the transaction's `created_at`, which is only consulted as a
+   * fallback when the contract payload omits a time field.
+   */
+  private rebuildInvoiceFromHistory(invoiceId: number): InvoiceRecord | undefined {
+    const history = this.repository.listInvoiceEvents?.(invoiceId);
+    if (!history) {
+      return undefined;
+    }
+
+    let invoice: InvoiceRecord | undefined;
+    for (const stored of history) {
+      const data = parseJson(stored.data, {});
+      const event: DecodedContractEvent = {
+        contractId: stored.contract_id,
+        rawEventType: stored.event_type,
+        contractEventType: stored.contract_event_type ?? canonicalEventType(stored.event_type),
+        topics: parseJson(stored.topics_json, []) as unknown[],
+        data,
+      };
+      const record: HorizonTransactionRecord = {
+        hash: stored.transaction_hash ?? '',
+        ledger: stored.ledger,
+        created_at: new Date(stored.timestamp * 1000).toISOString(),
+        paging_token: stored.transaction_paging_token ?? '',
+        result_meta_xdr: '',
+      };
+      const processed = normalizeProcessedEvent(
+        event,
+        record,
+        stored.event_index ?? 0,
+        invoice,
+        toRecordPayload(data)
+      );
+      invoice = processed.invoiceRow ?? invoice;
+    }
+    return invoice;
+  }
+
+  /**
+   * Emit the `ReorgDetected` entry for a flagged divergence and hand it to
+   * the recovery callback. The detector has already latched the halt, so the
+   * stream can keep running — nothing further is persisted until recovery
+   * clears the latch (or the callback is deliberately omitted and the
+   * divergence stays flagged for an operator/consistency job to resolve).
+   */
+  private async handleReorg(divergence: ReorgDivergence): Promise<void> {
+    this.logger.error(
+      `ReorgDetected ledger=${divergence.divergenceLedger} reason=${divergence.reason} ` +
+        `fork=${divergence.commonAncestorLedger} detectedBy=${divergence.detectedBy}`
+    );
+    this.logger.error(divergence.message);
+
+    if (!this.onReorgDetected) {
+      return;
+    }
+
+    try {
+      await this.onReorgDetected(divergence);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        `reorg recovery failed at ledger ${divergence.divergenceLedger}: ${message}`
+      );
+      // The halt latch stays set on failure: ingestion remains blocked until
+      // a recovery succeeds rather than resuming on a broken chain.
+    }
+  }
+
+  private advanceLiveCursor(record: HorizonTransactionRecord): void {
+    const currentCursor = this.repository.getState(LAST_CURSOR_STATE_KEY);
+    if (
+      currentCursor !== undefined &&
+      isNumericCursor(currentCursor) &&
+      isNumericCursor(record.paging_token) &&
+      BigInt(record.paging_token) <= BigInt(currentCursor)
+    ) {
+      return;
+    }
+
+    this.repository.setState(LAST_CURSOR_STATE_KEY, record.paging_token);
+    this.repository.setState(LAST_LEDGER_STATE_KEY, String(record.ledger));
   }
 }
 
@@ -565,6 +825,14 @@ function normalizeJsonValue(value: unknown): unknown {
   return value;
 }
 
+function parseJson(text: string, fallback: unknown): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return fallback;
+  }
+}
+
 function toRecordPayload(value: unknown): Record<string, unknown> {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     return value as Record<string, unknown>;
@@ -583,6 +851,13 @@ function coerceString(value: unknown, fallback = ''): string {
   }
 
   return fallback;
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return undefined;
 }
 
 function coerceNullableString(value: unknown): string | null {
@@ -644,6 +919,10 @@ function parseRecordTimestamp(record: HorizonTransactionRecord): number {
   }
 
   return record.ledger;
+}
+
+function isNumericCursor(cursor: string): boolean {
+  return /^\d+$/.test(cursor);
 }
 
 function canonicalEventType(rawEventType: string): string {
@@ -709,6 +988,20 @@ function canonicalEventType(rawEventType: string): string {
       return 'InsurancePremiumRateGovernance';
     case 'cap_set':
       return 'InsuranceBalanceCapSet';
+    // TWAP Oracle events
+    case 'twap_enabled':
+      return 'TwapEnabledForFeed';
+    case 'twap_window_updated':
+      return 'TwapWindowUpdated';
+    case 'twap_insufficient_data':
+      return 'TwapInsufficientData';
+    // Invoice evidence commitment lifecycle (Issue #1165)
+    case 'evidence_submitted':
+      return 'EvidenceSubmitted';
+    case 'evidence_verified':
+      return 'EvidenceVerified';
+    case 'evidence_rejected':
+      return 'EvidenceRejected';
     default:
       return normalized
         .split('_')
@@ -716,7 +1009,7 @@ function canonicalEventType(rawEventType: string): string {
           if (part.toLowerCase() === 'lp') {
             return 'LP';
           }
-          return part ? part[0].toUpperCase() + part.slice(1) : '';
+          return part ? part.charAt(0).toUpperCase() + part.slice(1) : '';
         })
         .join('');
   }
@@ -754,6 +1047,13 @@ function inferRawEventType(contractEventType: string): string {
     InsuranceAdminCancelled: 'adm_cncl',
     InsurancePremiumRateGovernance: 'prem_gov',
     InsuranceBalanceCapSet: 'cap_set',
+    TwapEnabledForFeed: 'twap_enabled',
+    TwapWindowUpdated: 'twap_window_updated',
+    TwapInsufficientData: 'twap_insufficient_data',
+    // Invoice evidence commitment lifecycle (Issue #1165)
+    EvidenceSubmitted: 'evidence_submitted',
+    EvidenceVerified: 'evidence_verified',
+    EvidenceRejected: 'evidence_rejected',
   };
 
   return mapping[contractEventType] ?? contractEventType.toLowerCase();
