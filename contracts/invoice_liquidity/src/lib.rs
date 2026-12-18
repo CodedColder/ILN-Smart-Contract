@@ -5118,3 +5118,5 @@ mod tests_pending_refund_breakdown;
 mod tests_oracle_price_diagnostics;
 // Issue #1371: typed migration-status view
 mod tests_migration_status;
+// Issue #1372: repository-level storage migration manifest
+mod tests_storage_migration_manifest;
