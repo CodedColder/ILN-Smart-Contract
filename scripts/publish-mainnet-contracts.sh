@@ -22,16 +22,11 @@
 #   ENV_FILE          Path to the contract-id env file (default: .contracts-mainnet.env)
 #   REPORT_FILE       Path to the verification report (default: verification-report.mainnet.json)
 #   MAINNET_USDC_SAC  Mainnet USDC SAC contract address (required)
-#   SKIP_VERIFICATION Set to "1" to bypass the verification-report gate (not
-#                      recommended; only for re-publishing an already-verified
-#                      table, e.g. after an unrelated README edit).
-
 set -euo pipefail
 
 ENV_FILE="${ENV_FILE:-.contracts-mainnet.env}"
 REPORT_FILE="${REPORT_FILE:-verification-report.mainnet.json}"
-README_FILE="README.md"
-SKIP_VERIFICATION="${SKIP_VERIFICATION:-0}"
+
 
 # Strkey contract addresses are 56 characters, base32 upper-case, and start
 # with 'C'. Validating the shape here catches truncated copy/pastes and
@@ -80,32 +75,6 @@ if [[ -n "${INSURANCE_POOL_ID:-}" ]]; then
   validate_contract_id "INSURANCE_POOL_ID" "${INSURANCE_POOL_ID}"
 fi
 
-if [[ "${SKIP_VERIFICATION}" != "1" ]]; then
-  if [[ ! -f "${REPORT_FILE}" ]]; then
-    echo "Missing ${REPORT_FILE}." >&2
-    echo "Run 'NETWORK=mainnet npx tsx scripts/verify-deployment.ts' first — contract IDs" >&2
-    echo "must pass verification before they can be published. (Set SKIP_VERIFICATION=1" >&2
-    echo "to bypass, e.g. when only re-publishing an unrelated README change.)" >&2
-    exit 1
-  fi
-
-  REPORT_NETWORK=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('network',''))" "${REPORT_FILE}")
-  REPORT_ALL_PASSED=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('allPassed', False))" "${REPORT_FILE}")
-
-  if [[ "${REPORT_NETWORK}" != "mainnet" ]]; then
-    echo "${REPORT_FILE} is a report for network '${REPORT_NETWORK}', not mainnet." >&2
-    exit 1
-  fi
-  if [[ "${REPORT_ALL_PASSED}" != "True" ]]; then
-    echo "${REPORT_FILE} reports failing checks (allPassed=${REPORT_ALL_PASSED})." >&2
-    echo "Fix the failures and re-run verify-deployment.ts before publishing." >&2
-    exit 1
-  fi
-  echo "Verification report OK (${REPORT_FILE}: network=mainnet, allPassed=true)."
-else
-  echo "SKIP_VERIFICATION=1 — publishing without checking a verification report." >&2
-fi
-
 TABLE_CONTENT=$(cat <<EOF
 | Resource | Contract ID | Notes |
 |----------|-------------|-------|
@@ -123,6 +92,33 @@ fi
 
 TABLE_CONTENT="${TABLE_CONTENT}
 | **Mainnet USDC (SAC)** | \`${MAINNET_USDC_SAC}\` | Referenced in SDK integration guide |"
+
+# Bind the published table to the verified network, IDs and signed release.
+# Re-publishing must never substitute a hash from the current build.
+release=$(node --import tsx scripts/release-manifest.ts verify)
+artifacts=$(python3 - "$REPORT_FILE" "$release" "$INVOICE_LIQUIDITY_ID" "$ILN_GOVERNANCE_ID" "$ILN_DISTRIBUTION_ID" "$REPUTATION_BONUS_ID" "${INSURANCE_POOL_ID:-}" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+release = json.loads(sys.argv[2])
+if report.get("network") != "mainnet" or report.get("allPassed") is not True:
+    sys.exit("Verified mainnet report required")
+ids = [value for value in sys.argv[3:] if value]
+if len(ids) != len(release["contracts"]) or len(set(ids)) != len(ids):
+    sys.exit("Deployment set does not match release")
+print("| Contract | WASM SHA-256 | Source revision |")
+print("| --- | --- | --- |")
+for entry, address in zip(release["contracts"], ids):
+    rows = [r for r in report["contracts"] if r["name"] == entry["name"] and r.get("id") == address]
+    expected = dict(status="matched", sha256=entry["sha256"], sourceCommit=release["sourceCommit"])
+    if len(rows) != 1 or rows[0].get("artifact") != expected:
+        sys.exit("Unknown or mismatched release identity: " + entry["name"])
+    print("|", entry["name"], "|", entry["sha256"], "|", release["sourceCommit"], "|")
+PYTHON
+)
+TABLE_CONTENT="${TABLE_CONTENT}
+
+${artifacts}"
 
 export README_MAINNET_TABLE="${TABLE_CONTENT}"
 

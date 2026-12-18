@@ -24,9 +24,12 @@
 set -euo pipefail
 
 DRY_RUN=0
+PREPARE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --prepare-release) PREPARE=1 ;;
+    *) echo "Unknown deployment option" >&2; exit 1 ;;
   esac
 done
 
@@ -77,24 +80,24 @@ if [[ "${DRY_RUN}" -ne 1 ]] && ! stellar keys address "${SOURCE}" &> /dev/null; 
   fi
   stellar keys add "${SOURCE}" --secret-key <<< "${STELLAR_MAINNET_DEPLOYER_SECRET}"
 fi
+CONTRACT_NAMES=(
+  invoice_liquidity
+  iln_governance
+  iln_distribution
+  reputation_bonus
+)
 
-if [[ "${DRY_RUN}" -ne 1 ]]; then
-  BALANCE=$(stellar keys balance "${SOURCE}" --network "${NETWORK}" 2>/dev/null || echo "0")
-  BALANCE_NUM=$(echo "${BALANCE}" | grep -oE '^[0-9]+(\.[0-9]+)?' || echo "0")
-  if (( $(echo "${BALANCE_NUM} < ${MIN_XLM_BALANCE}" | bc -l 2>/dev/null || echo 1) )); then
-    echo "Deployer balance is ${BALANCE} XLM — below the recommended minimum of ${MIN_XLM_BALANCE} XLM for four contract deploys." >&2
-    echo "Fund the account manually — mainnet has no friendbot." >&2
+# Only the preparation step may rebuild or optimize the artifacts.
+if [[ "$PREPARE" == 1 ]]; then
+  if [[ -n "$(git status --porcelain -- contracts Cargo.toml Cargo.lock)" ]]; then
+    echo "Commit contract and dependency changes before preparing a release." >&2
     exit 1
   fi
-  echo "  Deployer balance: ${BALANCE} XLM (sufficient)."
-else
-  echo "  (dry-run) Would check '${SOURCE}' balance >= ${MIN_XLM_BALANCE} XLM."
-fi
-
+  unset STELLAR_MAINNET_DEPLOYER_SECRET
 # [3/5] Build + shrink WASM
 echo ""
 echo "[3/5] Building optimized WASM..."
-cargo build --target wasm32v1-none --release
+cargo build --locked --target wasm32v1-none --release
 
 strip_spec() {
   python3 -c "
@@ -151,16 +154,83 @@ for contract_name in "${CONTRACT_NAMES[@]}"; do
       -o "${wasm_path}.tmp" "${wasm_path}"
     mv "${wasm_path}.tmp" "${wasm_path}"
   fi
+  wasm_size=$(wc -c < "$wasm_path")
+  if (( wasm_size > 131072 )); then
+    echo "Optimized WASM still exceeds the size limit: $contract_name" >&2
+    exit 1
+  fi
   echo "  ${contract_name}: $((wasm_size / 1024)) KB (OK)"
 done
+
+  mkdir -p target/iln-release
+  for name in "${CONTRACT_NAMES[@]}"; do
+    cp "target/wasm32v1-none/release/$name.wasm" "target/iln-release/$name.wasm"
+  done
+  node --import tsx scripts/release-manifest.ts prepare
+  exit 0
+fi
+
+echo "=== ILN Mainnet Deploy ==="
+echo "Mode: $([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo LIVE)"
+echo ""
+
+if [[ "${DRY_RUN}" -ne 1 && "${CONFIRM:-}" != "${CONFIRM_PHRASE}" ]]; then
+  echo "Refusing to deploy: set CONFIRM=\"${CONFIRM_PHRASE}\" to acknowledge this is a live mainnet deployment." >&2
+  exit 1
+fi
+
+# Verify before any key, RPC or transaction operation.
+release=$(node --import tsx scripts/release-manifest.ts verify)
+
+# [1/5] Network configuration
+echo "[1/5] Checking network configuration..."
+if ! stellar network ls | grep -q "^${NETWORK}$"; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "  (dry-run) Would add network '${NETWORK}' — not configured yet."
+  else
+    echo "Network '${NETWORK}' is not configured." >&2
+    echo "Configure it with: stellar network add --global ${NETWORK} --rpc-url <mainnet-rpc-url> --network-passphrase \"Public Global Stellar Network ; September 2015\"" >&2
+    exit 1
+  fi
+else
+  echo "  Network '${NETWORK}' is configured."
+fi
+
+# [2/5] Deployer key + balance (never auto-funded on mainnet)
+echo ""
+echo "[2/5] Checking deployer account..."
+if ! stellar keys address "${SOURCE}" &> /dev/null; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "  (dry-run) Deployer key '${SOURCE}' does not exist yet — would need to be added from STELLAR_MAINNET_DEPLOYER_SECRET."
+  else
+    if [[ -z "${STELLAR_MAINNET_DEPLOYER_SECRET:-}" ]]; then
+      echo "Missing STELLAR_MAINNET_DEPLOYER_SECRET and no '${SOURCE}' key found." >&2
+      exit 1
+    fi
+    stellar keys add "${SOURCE}" --secret-key <<< "${STELLAR_MAINNET_DEPLOYER_SECRET}"
+  fi
+fi
+
+if [[ "${DRY_RUN}" -ne 1 ]]; then
+  BALANCE=$(stellar keys balance "${SOURCE}" --network "${NETWORK}" 2>/dev/null || echo "0")
+  BALANCE_NUM=$(echo "${BALANCE}" | grep -oE '^[0-9]+(\.[0-9]+)?' || echo "0")
+  if (( $(echo "${BALANCE_NUM} < ${MIN_XLM_BALANCE}" | bc -l 2>/dev/null || echo 1) )); then
+    echo "Deployer balance is ${BALANCE} XLM — below the recommended minimum of ${MIN_XLM_BALANCE} XLM for four contract deploys." >&2
+    echo "Fund the account manually — mainnet has no friendbot." >&2
+    exit 1
+  fi
+  echo "  Deployer balance: ${BALANCE} XLM (sufficient)."
+else
+  echo "  (dry-run) Would check '${SOURCE}' balance >= ${MIN_XLM_BALANCE} XLM."
+fi
 
 # [4/5] Deploy (or print the plan)
 echo ""
 echo "[4/5] Deploying contracts..."
-if [[ "${DRY_RUN}" -ne 1 ]]; then declare -A CONTRACT_IDS; fi
+CONTRACT_IDS=()
 
 for contract_name in "${CONTRACT_NAMES[@]}"; do
-  wasm_path="target/wasm32v1-none/release/${contract_name}.wasm"
+  wasm_path="target/iln-release/${contract_name}.wasm"
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo ""
@@ -177,10 +247,18 @@ for contract_name in "${CONTRACT_NAMES[@]}"; do
     --source "${SOURCE}" \
     --wasm "${wasm_path}" 2>&1)
 
-  wasm_hash=$(echo "${upload_output}" | grep -oP '\b[a-f0-9]{64}\b' | head -1 || true)
+  wasm_hash=$(echo "${upload_output}" | grep -oE '[a-f0-9]{64}' | head -1 || true)
   if [[ -z "${wasm_hash}" ]]; then
     echo "Failed to upload WASM for ${contract_name}" >&2
-    echo "${upload_output}" >&2
+    exit 1
+  fi
+
+  expected=$(printf '%s' "$release" | python3 -c '
+import json, sys
+print(next(c["sha256"] for c in json.load(sys.stdin)["contracts"] if c["name"] == sys.argv[1]))
+' "$contract_name")
+  if [[ "$wasm_hash" != "$expected" ]]; then
+    echo "Uploaded digest mismatch: $contract_name" >&2
     exit 1
   fi
 
@@ -189,14 +267,13 @@ for contract_name in "${CONTRACT_NAMES[@]}"; do
     --source "${SOURCE}" \
     --wasm-hash "${wasm_hash}" 2>&1)
 
-  contract_id=$(echo "${deploy_output}" | grep -oP '[A-Z0-9]{56}' | tail -1 || true)
+  contract_id=$(echo "${deploy_output}" | grep -oE 'C[A-Z2-7]{55}' | tail -1 || true)
   if [[ -z "${contract_id}" ]]; then
     echo "Failed to deploy ${contract_name}" >&2
-    echo "${deploy_output}" >&2
     exit 1
   fi
 
-  CONTRACT_IDS[${contract_name}]="${contract_id}"
+  CONTRACT_IDS+=("${contract_id}")
   echo "  ${contract_name}=${contract_id}"
 done
 
@@ -222,10 +299,10 @@ cat > "${ENV_FILE}" <<EOF
 # Contract IDs for ${NETWORK} network
 # Generated: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
-INVOICE_LIQUIDITY_ID=${CONTRACT_IDS[invoice_liquidity]}
-ILN_GOVERNANCE_ID=${CONTRACT_IDS[iln_governance]}
-ILN_DISTRIBUTION_ID=${CONTRACT_IDS[iln_distribution]}
-REPUTATION_BONUS_ID=${CONTRACT_IDS[reputation_bonus]}
+INVOICE_LIQUIDITY_ID=${CONTRACT_IDS[0]}
+ILN_GOVERNANCE_ID=${CONTRACT_IDS[1]}
+ILN_DISTRIBUTION_ID=${CONTRACT_IDS[2]}
+REPUTATION_BONUS_ID=${CONTRACT_IDS[3]}
 NETWORK=${NETWORK}
 SOURCE=${SOURCE}
 MAINNET_USDC_SAC=${MAINNET_USDC_SAC:-}
@@ -234,10 +311,11 @@ EOF
 cat > "${SUMMARY_FILE}" <<EOF
 {
   "network": "${NETWORK}",
-  "invoice_liquidity": "${CONTRACT_IDS[invoice_liquidity]}",
-  "iln_governance": "${CONTRACT_IDS[iln_governance]}",
-  "iln_distribution": "${CONTRACT_IDS[iln_distribution]}",
-  "reputation_bonus": "${CONTRACT_IDS[reputation_bonus]}"
+  "release": ${release},
+  "invoice_liquidity": "${CONTRACT_IDS[0]}",
+  "iln_governance": "${CONTRACT_IDS[1]}",
+  "iln_distribution": "${CONTRACT_IDS[2]}",
+  "reputation_bonus": "${CONTRACT_IDS[3]}"
 }
 EOF
 
