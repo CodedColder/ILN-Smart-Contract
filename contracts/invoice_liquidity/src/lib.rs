@@ -40,7 +40,9 @@ pub use crate::invoice::{
     TopPayerEntry,
 };
 pub use crate::nft::InvoiceNftMetadata;
-pub use crate::storage::{DataKey, InitializationState};
+pub use crate::storage::{
+    DataKey, InitializationState, LegacyFieldStatus, MigrationStatus, SchemaVersionStatus,
+};
 pub use config::{Config, ConfigError};
 pub use errors::ContractError;
 pub use events::RollbackRehearsalReport;
@@ -290,6 +292,19 @@ impl InvoiceLiquidityContract {
         env: Env,
     ) -> crate::storage::InitializationState {
         crate::storage::get_initialization_state(&env)
+    }
+
+    // ------------------------------------------------------------
+    // Migration status view (Issue #1371)
+    // ------------------------------------------------------------
+    /// Access: Anyone
+    ///
+    /// Read-only migration preflight for deployment tooling: the deployed
+    /// schema version, the next supported migration (if any), and whether
+    /// the v3 `TokenDecimals` backfill has completed. Never writes storage
+    /// and never calls `migrate()`. See [`crate::storage::MigrationStatus`].
+    pub fn get_migration_status(env: Env) -> crate::storage::MigrationStatus {
+        crate::storage::get_migration_status(&env)
     }
 
     // ------------------------------------------------------------
@@ -5101,3 +5116,5 @@ mod tests_funding_allocation;
 mod tests_pending_refund_breakdown;
 // Issues #1365/#1366: verified-price provenance and per-source health
 mod tests_oracle_price_diagnostics;
+// Issue #1371: typed migration-status view
+mod tests_migration_status;
