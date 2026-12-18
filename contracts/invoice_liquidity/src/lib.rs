@@ -5120,3 +5120,5 @@ mod tests_oracle_price_diagnostics;
 mod tests_migration_status;
 // Issue #1372: repository-level storage migration manifest
 mod tests_storage_migration_manifest;
+// Issue #1367: differential test for direct vs TWAP-aware price selection
+mod tests_price_selection_differential;
