@@ -15,6 +15,7 @@ import { resolve, join } from "path";
 import { pathToFileURL } from "url";
 import { createHash } from "crypto";
 import { execSync } from "child_process";
+import { core, identity, verifiedRelease, type Manifest } from "./release-manifest.ts";
 import { tmpdir } from "os";
 
 // Defaults are keyed off NETWORK so that setting NETWORK=mainnet without also
@@ -230,7 +231,9 @@ function checkWasmHashMatch(
   contractName: string,
   contractId: string
 ): CheckResult | null {
-  const localPath = LOCAL_WASM_PATHS[contractName];
+  const localPath = NETWORK === "mainnet"
+    ? `target/iln-release/${contractName}.wasm`
+    : LOCAL_WASM_PATHS[contractName];
   if (!localPath || !existsSync(resolve(localPath))) {
     return null;
   }
@@ -318,7 +321,7 @@ async function simulateViewFunction(
     .setTimeout(30)
     .build();
   const simulated = await server.simulateTransaction(tx);
-  if (rpc.Api.isSimulateTransactionError(simulated)) {
+  if (rpc.Api.isSimulationError(simulated)) {
     throw new Error(`Simulation failed for '${functionName}': ${JSON.stringify(simulated.error)}`);
   }
   return simulated;
@@ -341,16 +344,16 @@ async function invokeContract(
     .setTimeout(30)
     .build();
   const simulated = await server.simulateTransaction(tx);
-  if (rpc.Api.isSimulateTransactionError(simulated)) {
+  if (rpc.Api.isSimulationError(simulated)) {
     throw new Error(`Simulation failed for '${functionName}': ${JSON.stringify(simulated.error)}`);
   }
   const txResult = rpc.assembleTransaction(tx, simulated).build();
   txResult.sign(signer);
   const response = await server.sendTransaction(txResult);
   if (response.status === "ERROR") {
-    throw new Error(`Send transaction failed: ${JSON.stringify(response.errorResultXdr)}`);
+    throw new Error(`Send transaction failed: ${JSON.stringify(response.errorResult)}`);
   }
-  let status = response.status;
+  let status: string = response.status;
   const txHash = response.hash;
   while (status === "PENDING") {
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -537,7 +540,16 @@ async function main() {
   const { reportFile, rollbackOnFailure } = parseArgs(process.argv.slice(2));
   assertNetworkConsistency();
 
-  const results: { name: string; tests: CheckResult[] }[] = [];
+  const results: { name: string; id: string; tests: CheckResult[]; artifact: ReturnType<typeof identity> }[] = [];
+  const summary = existsSync(SUMMARY_FILE) ? JSON.parse(readFileSync(SUMMARY_FILE, "utf8")) : {};
+  let release: Manifest | undefined;
+  if (summary.release) {
+    try {
+      release = verifiedRelease();
+    } catch {
+      console.error("Cannot authenticate deployment artifacts. Check the manifest, key, commit and WASM files.");
+    }
+  }
   const server = new rpc.Server(SOROBAN_RPC_URL);
 
   const contracts = loadContractIds();
@@ -574,7 +586,16 @@ async function main() {
       tests.push({ name: "get_version", passed: false, error: err.message });
     }
 
+    const artifact = identity(contract.name, contract.id, summary, release);
     const wasmCheck = checkWasmHashMatch(contract.name, contract.id);
+    console.log("  Artifact:", artifact.sha256, "source:", artifact.sourceCommit);
+    if (NETWORK === "mainnet" || summary.release) {
+      tests.push({
+        name: "release_identity",
+        passed: artifact.status === "matched" && summary.network === NETWORK && wasmCheck?.passed === true,
+      });
+    }
+    if (!wasmCheck) console.log("  SKIPPED wasm_hash_match — missing artifact or unavailable fetch");
     if (wasmCheck) {
       console.log(`  ${wasmCheck.passed ? "PASS" : "FAIL"}  ${wasmCheck.name}${wasmCheck.error ? "  => " + wasmCheck.error : ""}`);
       tests.push(wasmCheck);
@@ -697,14 +718,16 @@ async function main() {
       }
     }
 
-    results.push({ name: contract.name, tests });
+    results.push({ name: contract.name, id: contract.id, artifact, tests });
   }
 
   console.log("\n=========================================");
   console.log("  VERIFICATION SUMMARY");
   console.log("=========================================");
   let totalPassed = 0;
-  let totalFailed = 0;
+  const missing = NETWORK === "mainnet" ? core.filter(name => !results.some(r => r.name === name)) : [];
+  for (const name of missing) console.error("Missing required contract:", name);
+  let totalFailed = missing.length;
   for (const r of results) {
     console.log(`  ${r.name}:`);
     for (const t of r.tests) {
@@ -730,7 +753,7 @@ async function main() {
 
   const report = {
     network: NETWORK,
-    sorobanRpcUrl: SOROBAN_RPC_URL,
+    sorobanRpcUrl: new URL(SOROBAN_RPC_URL).origin,
     timestamp: new Date().toISOString(),
     totalPassed,
     totalFailed,

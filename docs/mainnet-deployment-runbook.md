@@ -23,6 +23,25 @@ Before beginning the mainnet deployment, ensure:
 
 ## Deployment Steps
 
+### Signed mainnet artifacts
+
+Install the locked workspace dependencies. From a clean
+checkout of the reviewed release commit, run `bash scripts/deploy-mainnet.sh --prepare-release`.
+This builds and optimizes the four contracts without contacting a signer or RPC.
+It stages the final bytes in `target/iln-release/` and writes
+`target/release-manifest.json`. Keep these files with the release.
+
+The release custodian signs the exact file bytes with the approved Stellar
+Ed25519 key using the SDK's `Keypair.sign(bytes)` interface. Save only the
+base64 detached signature as `target/release-manifest.json.sig`. Obtain
+`ILN_RELEASE_PUBLIC_KEY` independently from the trusted release configuration.
+Never put a seed in a command, manifest or repository. The signed payload is
+compact UTF-8 JSON with fixed field and contract order and one final LF.
+It records the source commit, Rust and Cargo versions, contract names and SHA-256
+digests. Rebuilding, optimizing or editing after signing requires a fresh review
+and signature. Run `node --import tsx scripts/release-manifest.ts verify` before
+continuing. The live deployment uses those staged bytes without rebuilding.
+
 ### Step 1: Pre-Deployment Dry Run
 
 Run a complete dry-run to identify any issues before the live deployment:
@@ -49,7 +68,7 @@ bash scripts/deploy-mainnet.sh
 ```
 
 The script will:
-1. Build optimized WASM with spec stripping and size optimization
+1. Verify the signed, optimized WASM artifacts
 2. Upload each contract WASM to mainnet
 3. Deploy contracts and capture contract IDs
 4. Write deployment results to `.contracts-mainnet.env` and `deploy-summary-mainnet.json`
@@ -70,10 +89,27 @@ This produces `verification-report.mainnet.json`. The report checks:
 - All four contracts exist on-chain
 - Contracts are initialized and responsive (`get_config` / `is_initialized` / admin / supply)
 - The effective RPC URL and network passphrase match the target network
-- WASM hashes match local release artefacts when both are available
+- Each fetched WASM hash matches the staged signed release
 - Admin is set correctly
 - SAC tokens are configured
 - No unexpected state divergence
+
+#### Interpreting WASM verification
+
+| State | Evidence and release decision | Recovery |
+| --- | --- | --- |
+| PASS | The fetched contract bytes and selected local WASM have equal SHA-256 digests. Mainnet publication also requires matching signed provenance and a green report. | Retain the report, deployment summary and signed release together. |
+| FAIL | A digest, source revision, signature or deployed identity differs. Block release. | Investigate the target network and ID, restore the reviewed artifacts and rerun verification. |
+| SKIPPED | The local WASM is absent, or Stellar CLI could not fetch the remote bytes. Neither provides evidence of a match. Both block mainnet sign-off. | Restore the staged release, install the CLI, check the network alias, RPC connectivity and contract ID, then rerun verification. |
+| NOT RUN | Verification never reached the comparison, for example because contract IDs were invalid or the gate found no contract changes. No release evidence exists. | Correct the records and run the verifier explicitly. Force the gate for release review. |
+
+Rerun `NETWORK=mainnet node --import tsx scripts/verify-deployment.ts` from
+the signed revision with the trusted public key configured. Older records show
+`unknown` for missing provenance. A fresh build cannot establish their history.
+The local release gate is separate from the remote comparison. Run
+`RELEASE_GATE_FORCE=1 bash scripts/release-gate.sh` with no skips. A failed
+step exits 1. Explicitly skipped steps exit 2 if nothing failed. Both block
+release. An unforced out-of-scope exit 0 means the gate did not run.
 
 To restore the previous local deployment records when verification fails, run with
 `--rollback-on-failure`. This restores `.contracts-mainnet.env` and the deployment summary

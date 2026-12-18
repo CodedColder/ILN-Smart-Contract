@@ -25,6 +25,7 @@ const STEPS = [
   'access-matrix',
   'public-docs',
   'abi-drift',
+  'release-manifest',
   'deploy-dry-run',
 ];
 

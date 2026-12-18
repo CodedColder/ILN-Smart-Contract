@@ -18,6 +18,7 @@
 #   public-docs    scripts/check-contract-public-docs.py (#857)
 #   abi-drift      regenerates docs/contract-abi.md + docs/contract-spec.json
 #                  and fails if either differs from the committed copy
+#   release-manifest verifies the staged artifacts against the signed release
 #   deploy-dry-run scripts/deploy-mainnet.sh --dry-run (no transactions)
 #
 # Scope: the gate only *requires* these steps when the release range touches
@@ -56,7 +57,7 @@ if [[ "$FORCE" != "1" ]]; then
       exit 0
     fi
     echo "Security-sensitive changes in $BASE...HEAD:"
-    echo "$changed" | sed 's/^/  /'
+    while IFS= read -r path; do printf '  %s\n' "$path"; done <<< "$changed"
   else
     echo "Base ref '$BASE' not found; failing closed and running the full gate."
   fi
@@ -103,6 +104,7 @@ run_step wasm-size bash scripts/check_wasm_size.sh
 run_step access-matrix python3 scripts/generate-access-control-matrix.py --check
 run_step public-docs python3 scripts/check-contract-public-docs.py
 run_step abi-drift abi_drift
+run_step release-manifest node --import tsx scripts/release-manifest.ts verify
 run_step deploy-dry-run bash scripts/deploy-mainnet.sh --dry-run
 
 echo ""
