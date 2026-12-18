@@ -75,6 +75,7 @@ The [SCF technical narrative](scf-technical-narrative.md) points here instead of
 | [Oracle Integration](oracle-integration.md) | Deploying and registering compatible oracles. |
 | [Oracle Provider Vetting](oracle-provider-vetting.md) | Governance vetting criteria and proposal template for approving oracle providers. |
 | [Oracle Attack Economics](oracle-attack-economics.md) | Cost/benefit model of oracle manipulation at current parameters, with recommendations. |
+| [Oracle Recovery Decision Table](oracle-recovery-decision-table.md) | Operator mapping from observed oracle/circuit state to safe diagnostic checks and permitted next actions. |
 
 
 ## Community, SCF, And Partners

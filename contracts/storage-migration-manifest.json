@@ -1,0 +1,41 @@
+{
+  "_comment": "Issue #1372. Repository-level manifest of each contract crate's current storage version, supported predecessor versions, and required deployment/migration order. Validated against source declarations by contracts/invoice_liquidity/src/tests_storage_migration_manifest.rs (run via `cargo test -p invoice_liquidity`). Only invoice_liquidity has a real multi-version migrate() today; the other crates are recorded at their implicit baseline version 1 so a future versioned migration can be compared against a known-good starting point.",
+  "schema_version": 1,
+  "crates": [
+    {
+      "name": "invoice_liquidity",
+      "current_version": 3,
+      "supported_predecessors": [1, 2],
+      "deployment_order": 1,
+      "notes": "Source of truth: contracts::constants::CURRENT_STORAGE_VERSION. migrate() is the only real migration entrypoint in the workspace today."
+    },
+    {
+      "name": "reputation_bonus",
+      "current_version": 1,
+      "supported_predecessors": [],
+      "deployment_order": 1,
+      "notes": "No cross-contract address in init(); no versioned storage schema yet."
+    },
+    {
+      "name": "insurance_pool",
+      "current_version": 1,
+      "supported_predecessors": [],
+      "deployment_order": 1,
+      "notes": "initialize(admin, coverage, token) takes no other contract's address; no versioned storage schema yet."
+    },
+    {
+      "name": "iln_distribution",
+      "current_version": 1,
+      "supported_predecessors": [],
+      "deployment_order": 2,
+      "notes": "initialize(iln_contract, gov_token) requires invoice_liquidity's address, so it must be deployed after order 1."
+    },
+    {
+      "name": "iln_governance",
+      "current_version": 1,
+      "supported_predecessors": [],
+      "deployment_order": 3,
+      "notes": "initialize(iln_contract, distribution_contract, reputation_bonus_contract, ...) requires invoice_liquidity, iln_distribution, and reputation_bonus addresses, so it must be deployed last."
+    }
+  ]
+}
