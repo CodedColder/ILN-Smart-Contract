@@ -268,8 +268,8 @@ Unlike the invoice lifecycle (one enum field on a mutable record), a `Governance
 | `Active` | `execute_proposal` (majority not reached) | `Rejected` | `now >= voting_end`; quorum reached; `votes_for <= votes_against` |
 | `Active` | `execute_proposal` (passes) | `Passed` | `now >= voting_end`; quorum reached; `votes_for > votes_against`; sets `eta_ledger = current_ledger + max(created_delay, execution_delay)` and records the queue-time policy version (Issue #982) |
 | `Active` | `veto_proposal` | `Vetoed` | Caller is stored admin; `VetoPowerEnabled == true` |
-| `Passed` | `execute_proposal` (timelock elapsed, call succeeds) | `Executed` | `current_ledger >= eta_ledger`; cross-contract call to the target contract returns `Ok(())` |
-| `Passed` | `execute_proposal` (timelock elapsed, call fails) | `Passed` | `current_ledger >= eta_ledger`; cross-contract call traps or errors — status/`eta_ledger` unchanged so a retry is possible (Issue #531) |
+| `Passed` | `execute_proposal` (timelock elapsed, call succeeds) | `Executed` | `current_ledger > eta_ledger` (Issue #979); cross-contract call to the target contract returns `Ok(())` |
+| `Passed` | `execute_proposal` (timelock elapsed, call fails) | `Passed` | `current_ledger > eta_ledger` (Issue #979); cross-contract call traps or errors — status/`eta_ledger` unchanged so a retry is possible (Issue #531) |
 | `Passed` | `veto_proposal` | `Vetoed` | Caller is stored admin; `VetoPowerEnabled == true` |
 | `Rejected` | — | — | Terminal state |
 | `Executed` | — | — | Terminal state |
@@ -338,6 +338,27 @@ Unlike the invoice lifecycle (one enum field on a mutable record), a `Governance
 **Rationale:** Temporary storage entries have a finite TTL and may be archived; a guard that only consults temporary storage would fail open, allowing a double vote or a reset of a partially-collected veto multisig (Issue #1099).
 
 **Enforcement:** `cast_vote` guard (temporary `HasVoted` **or** persistent `VoteReceipt`), persistent `VoteReceipt` write, `has_voted`/`get_applied_vote_weight` fallbacks, and `veto_proposals_from_persistent`/`VetoApprovalReceipt` per-signer durability in `contracts/iln_governance/src/lib.rs`. Tests: `test_vote_receipt_survives_temporary_archival`, `test_vote_receipt_persistent_mirror_written_with_ttl`, `test_veto_approval_receipt_survives_archival_and_dedups`.
+
+### Invariant TL1: Proposal Execution Delay Immutability
+**Property:** For any proposal `p`, `p`'s execution delay is locked at proposal creation (`create_proposal`) into `StorageKey::ProposalExecutionDelay(id)` and cannot be modified by subsequent admin/governance calls to `set_execution_delay`.
+
+**Rationale:** Prevents governance delay manipulation or retroactive shortening during the voting or timelock period of an in-flight proposal (Issue #978).
+
+**Enforcement:** `execute_proposal` reads `StorageKey::ProposalExecutionDelay(proposal_id)` to compute `eta_ledger = current_ledger + delay`.
+
+### Invariant TL2: Strict Timelock Boundary
+**Property:** A passed proposal with `eta_ledger` cannot be executed at or before `eta_ledger`. Execution is valid if and only if `current_ledger > eta_ledger`.
+
+**Rationale:** Prevents zero-delay bypass and race conditions where execution occurs within the same ledger as proposal passage or ETA (Issue #979).
+
+**Enforcement:** `execute_proposal` enforces `if current_ledger <= proposal.eta_ledger { return Err(GovernanceError::TimelockNotExpired); }`.
+
+### Invariant TL3: Timelock Lifecycle Event Observability
+**Property:** Timelock queueing (`Active -> Passed`) and execution (`Passed -> Executed`) transitions emit dedicated, structured audit events (`TimelockScheduled` and `TimelockExecuted`).
+
+**Rationale:** Provides off-chain indexers and stakeholders with unambiguous, verifiable audit trails for timelock entry and execution (Issue #980).
+
+**Enforcement:** `execute_proposal` publishes `TimelockScheduled` upon status transition to `Passed`, and `TimelockExecuted` alongside `ProposalExecuted` upon status transition to `Executed`.
 
 ---
 

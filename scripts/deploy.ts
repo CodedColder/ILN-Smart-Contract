@@ -6,12 +6,7 @@ import { resolve } from "path";
 
 const WASM_SIZE_BUDGET = 100 * 1024;
 
-const CONTRACTS: Record<string, string> = {
-  invoice_liquidity: "target/wasm32v1-none/release/invoice_liquidity.wasm",
-  iln_governance: "target/wasm32v1-none/release/iln_governance.wasm",
-  iln_distribution: "target/wasm32v1-none/release/iln_distribution.wasm",
-  reputation_bonus: "target/wasm32v1-none/release/reputation_bonus.wasm",
-};
+import { contracts as CONTRACTS } from "./deployment";
 
 interface DeployResult {
   contractName: string;

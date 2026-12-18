@@ -40,6 +40,46 @@ ENV_FILE=".contracts-${NETWORK}.env"
 CONFIRM_PHRASE="DEPLOY TO MAINNET"
 MIN_XLM_BALANCE=20
 
+echo "=== ILN Mainnet Deploy ==="
+echo "Mode: $([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo LIVE)"
+echo ""
+
+if [[ "${DRY_RUN}" -ne 1 && "${CONFIRM:-}" != "${CONFIRM_PHRASE}" ]]; then
+  echo "Refusing to deploy: set CONFIRM=\"${CONFIRM_PHRASE}\" to acknowledge this is a live mainnet deployment." >&2
+  exit 1
+fi
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  unset STELLAR_MAINNET_DEPLOYER_SECRET
+  trap 'echo "blocked: dry-run checks failed" >&2' ERR
+  echo "skipped: signer, balance, submission and deployment records"
+fi
+
+# [1/5] Network configuration
+echo "[1/5] Checking network configuration..."
+if ! stellar network ls | grep -q "^${NETWORK}$"; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "blocked: configure mainnet before deployment" >&2
+    exit 1
+  else
+    echo "Network '${NETWORK}' is not configured." >&2
+    echo "Configure it with: stellar network add --global ${NETWORK} --rpc-url <mainnet-rpc-url> --network-passphrase \"Public Global Stellar Network ; September 2015\"" >&2
+    exit 1
+  fi
+else
+  echo "  Network '${NETWORK}' is configured."
+fi
+
+# [2/5] Deployer key + balance (never auto-funded on mainnet)
+echo ""
+echo "[2/5] Checking deployer account..."
+if [[ "${DRY_RUN}" -ne 1 ]] && ! stellar keys address "${SOURCE}" &> /dev/null; then
+  if [[ -z "${STELLAR_MAINNET_DEPLOYER_SECRET:-}" ]]; then
+    echo "Missing STELLAR_MAINNET_DEPLOYER_SECRET and no '${SOURCE}' key found." >&2
+    exit 1
+  fi
+  stellar keys add "${SOURCE}" --secret-key <<< "${STELLAR_MAINNET_DEPLOYER_SECRET}"
+fi
 CONTRACT_NAMES=(
   invoice_liquidity
   iln_governance
@@ -87,10 +127,17 @@ with open(sys.argv[1], 'wb') as f: f.write(out)
 " "$1"
 }
 
+CONTRACT_NAMES=(
+  invoice_liquidity
+  iln_governance
+  iln_distribution
+  reputation_bonus
+)
+
 for contract_name in "${CONTRACT_NAMES[@]}"; do
   wasm_path="target/wasm32v1-none/release/${contract_name}.wasm"
   if [[ ! -f "${wasm_path}" ]]; then
-    echo "WASM not found: ${wasm_path}" >&2
+    echo "blocked: WASM not found: ${wasm_path}" >&2
     exit 1
   fi
 
@@ -187,7 +234,7 @@ for contract_name in "${CONTRACT_NAMES[@]}"; do
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo ""
-    echo "  (dry-run) Would run:"
+    echo "  planned:"
     echo "    stellar contract upload --network ${NETWORK} --source ${SOURCE} --wasm ${wasm_path}"
     echo "    stellar contract deploy --network ${NETWORK} --source ${SOURCE} --wasm-hash <hash-from-upload>"
     continue
