@@ -1,7 +1,7 @@
 # ADR-005: Governance Timelock Length (No Timelock in v1)
 
 **Date:** 2024-05-01  
-**Status:** Accepted
+**Status:** Accepted — amended by Issues #981 and #982 (see "Amendment" below)
 
 ## Context
 
@@ -37,13 +37,27 @@ Competing concerns:
 
 ## Decision
 
-**No timelock delay in v1; configurable timelock activated in Phase 3 / Wave 9.**
-Initially in v1, `execute_proposal` was callable immediately after the 3-day voting window closed, provided quorum and majority criteria were met, with admin veto power serving as an emergency brake.
+**Phase 3 Timelock Implementation and Hardening (Issues #985, #987, #989, #990).**
 
-Per the protocol roadmap, timelock enforcement was activated prior to disabling admin veto power. In Wave 9 (Issues #978, #979, #980), timelock mechanics were hardened against audit failure modes:
-1. **Immutable Proposal Delay (#978)**: Delay configuration is snapshotted into `StorageKey::ProposalExecutionDelay(id)` at proposal creation (`create_proposal`). Global changes via `set_execution_delay` apply only to future proposals and cannot retroactively compress or extend the delay of in-flight proposals.
-2. **Current-Ledger Execution Rejection (#979)**: Execution where `current_ledger <= proposal.eta_ledger` is strictly rejected with `TimelockNotExpired`. Proposals cannot execute in the same ledger where ETA is set or reached; execution strictly requires `current_ledger > proposal.eta_ledger`, guaranteeing at least one discrete ledger boundary after ETA.
-3. **Auditable Lifecycle Events (#980)**: Transitions emit dedicated indexing events: `TimelockScheduled(proposal_id, eta_ledger, execution_delay)` when entering timelock (`Active -> Passed`), and `TimelockExecuted(proposal_id, eta_ledger, execution_ledger)` alongside `ProposalExecuted` upon execution (`Passed -> Executed`).
+While v1 initially launched without an execution delay, ADR-012 Phase 3 established a governance execution timelock with the following critical security controls:
+
+1. **Minimum Production Delay Bounds (Issue #985):**
+   `set_execution_delay(delay)` enforces bounds to prevent governance deadlocks (`MAX_EXECUTION_DELAY_LEDGERS = 518_400` ~ 30 days) and guarantees that once admin veto power is disabled (`!is_veto_power_enabled()`), execution delay cannot be reduced below `MIN_PRODUCTION_EXECUTION_DELAY_LEDGERS` (17,280 ledgers ~ 24 hours), resolving the decentralized transition risk.
+2. **Rollover-Safe Eta Comparisons (Issue #987):**
+   Proposal scheduling and execution timelock checks utilize RFC 1982 serial number arithmetic (`is_eta_reached`) and wrapping addition (`wrapping_add`), preventing execution stalls or bypasses across ledger sequence boundaries or rollover at `u32::MAX`.
+3. **Veto Transition State Machine (Issue #989):**
+   The multisig veto mechanism implements an explicit finite state machine (`VetoStatus`: `Uninitiated -> Pending -> Executed`), emitting `VetoStateTransition` events and exposing `get_veto_state(proposal_id)` for transparent on-chain auditing.
+4. **Veto-Disable Authorization and Reason Recording (Issue #990):**
+   Permanent disablement of admin veto power (`disable_veto_power` / `disable_veto_power_with_reason`) records caller authorization, ledger sequence, and reason hash in `VetoDisableRecord`, prevents redundant disable calls (`VetoPowerAlreadyDisabled`), and emits structured `VetoDisableRecorded` events.
+
+5. **Legacy Zero-Delay Migration (Issue #992):**
+   A stored delay of `0` (never set) and `Passed` proposals with `eta_ledger == 0` predate the timelock. Once veto power is retired the effective delay is clamped to `MIN_PRODUCTION_EXECUTION_DELAY_LEDGERS` (`get_effective_execution_delay`), `migrate_legacy_execution_delay` (admin, idempotent) persists the floor with an audit record, and a legacy `Passed` proposal must be re-stamped with `rebase_legacy_proposal_eta` (permissionless, can only postpone) before it can execute. A computed eta that wraps onto `0` is moved to `1` so it can never be mistaken for the legacy sentinel.
+6. **Proposer Identity Binding (Issue #998):**
+   `create_proposal` stores the proposer under `ProposalProposer(id)`. `execute_proposal` (queue and execute) and `veto_proposal` refuse with `ProposerIdentityMismatch` if the stored proposal disagrees; pre-binding proposals are backfilled once.
+7. **Checkpoints Bound to the Snapshot Ledger (Issue #1001):**
+   A vote uses the newest checkpoint recorded at least `MIN_VOTE_HOLD_LEDGERS` before the proposal's snapshot ledger. `checkpoint_balance` demotes the replaced checkpoint into one prior slot (two slots per voter, no unbounded growth), so refreshing after a snapshot no longer disenfranchises the voter. A proposal without a snapshot ledger fails with `SnapshotLedgerMissing` instead of silently using the current ledger.
+
+Threat model: [`docs/timelock-threat-model.md`](../timelock-threat-model.md).
 
 ## Alternatives Considered
 
@@ -52,18 +66,16 @@ Per the protocol roadmap, timelock enforcement was activated prior to disabling 
 | **24-hour timelock** | Adds friction without meaningful security benefit while the admin veto exists; a 24-hour window is too short for large token holders to coordinate a response anyway. |
 | **48-hour timelock** | Same reasoning as 24-hour; the admin veto already covers the early phase. |
 | **7-day timelock (Compound-style)** | Appropriate for a mature, decentralised protocol, but excessive for a protocol in active parameter tuning. Would slow down legitimate fee adjustments. |
-| **Configurable timelock (governance sets the delay)** | Correct long-term design, but adds implementation complexity at v1. Deferred to a future upgrade. |
+| **Configurable timelock (governance sets the delay)** | Implemented in Phase 3 with strict production delay bounds and bounds enforcement upon veto retirement (Issue #985). |
 | **Optimistic execution with challenge period** | Complex to implement correctly; requires a separate challenge mechanism and bond. Out of scope for v1. |
 
 ## Consequences
 
 **Positive:**
-- Proposals can be executed immediately after voting closes, enabling rapid
-  response to protocol conditions.
-- Implementation is simpler — no timelock storage, no expiry checks on
-  execution.
-- The admin veto provides equivalent protection during the early phase when
-  token distribution is concentrated.
+- Proposals are safely timelocked with bounded delays (`17_280..=518_400` ledgers), ensuring community reaction windows.
+- Eta comparisons remain sound and verified even across ledger rollover boundaries.
+- Veto approvals follow a deterministic finite state machine with queryable state and event traces.
+- Veto retirement permanently audits the authorization and justification on-chain.
 
 **Negative / Trade-offs:**
 - Without a timelock, a proposal that passes cannot be stopped by the community
@@ -71,5 +83,35 @@ Per the protocol roadmap, timelock enforcement was activated prior to disabling 
   decentralised protocol.
 - The absence of a timelock is a known deviation from DeFi governance best
   practices (MakerDAO, Compound, Uniswap all use timelocks of 2–7 days).
-- **Action required (Completed):** A configurable timelock has been implemented, hardened, and activated. Enforcement of `TimelockNotExpired` is live on `execute_proposal` with immutable per-proposal delay binding (#978), strict post-ETA boundary verification (#979), and auditable event emission (#980).
-- The `TimelockNotExpired` error is actively enforced; execution attempts with `current_ledger <= eta_ledger` are rejected.
+- **Action required:** A timelock must be implemented and activated via a
+  governance upgrade before `disable_veto_power()` is called. Failure to do
+  so leaves the protocol without any execution delay after full decentralisation.
+- The `TimelockNotExpired` error is reserved but unimplemented; contributors
+  must not assume it is enforced. *(Superseded: `execute_proposal` now
+  enforces `eta_ledger` via the admin-configured `execution_delay`.)*
+
+## Amendment (Issues #981, #982)
+
+The "Action required" above is now enforced on-chain rather than left to
+process:
+
+- **#981 — active timelock before veto disablement.** `disable_veto_power()`
+  returns `TimelockNotActive` unless `execution_delay >=
+  MIN_ACTIVE_TIMELOCK_LEDGERS` (17,280 ledgers ≈ 24 h). After the veto is
+  disabled, `set_execution_delay` rejects any value below that floor, so the
+  invariant "veto enabled OR active timelock" holds at every state.
+  `set_execution_delay` also now returns `NotInitialized` before
+  `initialize` instead of letting the first caller claim the admin slot.
+- **#982 — timelock policy version on proposals.** The contract keeps a
+  monotonically increasing `TimelockPolicyVersion` (bumped by an effective
+  `set_execution_delay` change and by `disable_veto_power`). Every proposal
+  persists a `ProposalTimelockPolicy` snapshot (creation version/delay/veto
+  state, queue version/ledger, applied delay). Queueing applies
+  `max(created_delay, current_delay)`; if the policy version changes after
+  queueing, execution requires `max(eta_ledger, queued_ledger +
+  current_delay)`. A policy change can lengthen but never shorten an
+  in-flight proposal's timelock — in particular, retiring the veto re-applies
+  the active timelock to proposals that were queued with a zero delay.
+
+Rollout, recovery and upgrade notes:
+[docs/governance-timelock-policy.md](../governance-timelock-policy.md).

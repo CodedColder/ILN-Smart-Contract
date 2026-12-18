@@ -14,6 +14,31 @@ pub enum InvoiceStatus {
     Defaulted,
 }
 
+
+fn evaluate_claim_gate(env: &Env, invoice_id: u64) -> ClaimStatus {   // ADAPT: id type
+    let claimed = read_claimed(env, invoice_id);                      // ADAPT: your storage readers
+    let evidence = read_evidence(env, invoice_id);                    // ADAPT: Option<Evidence>
+    let window: u64 = read_review_window(env);                        // ADAPT
+
+    let evidence_present = evidence.is_some();
+    let earliest_eligible_at = evidence
+        .as_ref()
+        .map(|e| e.submitted_at.saturating_add(window));              // ADAPT: field name
+
+    let now = env.ledger().timestamp();
+    let gate_reason = if claimed {
+        ClaimGateReason::AlreadyClaimed
+    } else if !evidence_present {
+        ClaimGateReason::NoEvidence
+    } else if now < earliest_eligible_at.unwrap() {                   // ADAPT: see boundary note
+        ClaimGateReason::ReviewWindowOpen
+    } else {
+        ClaimGateReason::Eligible
+    };
+
+    ClaimStatus { evidence_present, earliest_eligible_at, claimed, gate_reason }
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Invoice {
@@ -135,6 +160,13 @@ pub fn handle_default(env: &Env, invoice_id: u64) -> Result<(), ContractError> {
 
     if invoice.status != InvoiceStatus::Pending && invoice.status != InvoiceStatus::Funded {
         return Err(ContractError::IllegalState);
+    }
+
+    // Permissionless, but only once the invoice is actually overdue: without
+    // this gate any caller could default a fresh invoice and damage both
+    // parties' reputation immediately.
+    if env.ledger().timestamp() <= invoice.due_date {
+        return Err(ContractError::InvoiceNotOverdue);
     }
 
     invoice.status = InvoiceStatus::Defaulted;

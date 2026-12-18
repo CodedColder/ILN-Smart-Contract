@@ -20,6 +20,7 @@
 
 import { SorobanRpc } from "@stellar/stellar-sdk";
 import type { ISigner } from "./signers/ISigner.js";
+import { ValidationError } from "./errors.js";
 
 // ---------------------------------------------------------------------------
 // Defaults
@@ -34,6 +35,55 @@ export const TESTNET_RPC_URL = "https://soroban-testnet.stellar.org";
  * Public Soroban RPC endpoint for Stellar Mainnet (Pubnet).
  */
 export const MAINNET_RPC_URL = "https://soroban.stellar.org";
+
+// ---------------------------------------------------------------------------
+// Contract registry
+// ---------------------------------------------------------------------------
+
+/** The five deployed ILN contract addresses for a given network. */
+export interface ContractAddresses {
+  /** Invoice-liquidity contract address. */
+  invoiceLiquidity: string;
+  /** Insurance pool contract address. */
+  insurancePool: string;
+  /** Distribution contract address. */
+  distribution: string;
+  /** Fund queue contract address. */
+  fundQueue: string;
+  /** NFT / reputation token contract address. */
+  nft: string;
+}
+
+/** Known network names. */
+export type NetworkName = "testnet" | "mainnet";
+
+/**
+ * Per-network contract registry.
+ *
+ * Testnet addresses are populated from the latest CI/CD deployment.
+ * Mainnet addresses are left empty until mainnet deployment; calling
+ * `ILNClient.mainnet()` without explicit overrides throws rather than
+ * silently using a bogus address (#876).
+ */
+export const CONTRACT_REGISTRY: Record<NetworkName, ContractAddresses> = {
+  testnet: {
+    invoiceLiquidity:
+      "CCVXGPKFAN374T62PLZAHWIS4UKUVTOYRD72HT36SGWWX7LRD5VFUUJD",
+    insurancePool: "",
+    distribution: "",
+    fundQueue: "",
+    nft: "",
+  },
+  mainnet: {
+    // Intentionally left empty — mainnet deployment not yet completed.
+    // ILNClient.mainnet() will throw if these are not populated.
+    invoiceLiquidity: "",
+    insurancePool: "",
+    distribution: "",
+    fundQueue: "",
+    nft: "",
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Configuration types
@@ -52,6 +102,18 @@ export interface ILNClientConfig {
    * Read-only methods like getReputation work without a signer.
    */
   signer?: ISigner;
+  /**
+   * Optional pre-populated contract addresses for all five ILN contracts.
+   * When provided, overrides the registry lookup for the bound network.
+   */
+  contracts?: Partial<ContractAddresses>;
+  /**
+   * Extra contract IDs that `submitBatchTransaction` may target in addition
+   * to the configured ILN contracts (e.g. the SEP-41 token contract for an
+   * `approve` call bundled with `fund_invoice`). Any call to a contract that
+   * is neither configured nor listed here is rejected before signing.
+   */
+  additionalContractIds?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +146,8 @@ export class ILNClient {
   readonly contractId: string;
   /** Optional signer for authenticated methods. */
   readonly signer?: ISigner | undefined;
+  /** Pre-populated contract addresses for all five ILN contracts. */
+  readonly contracts: ContractAddresses;
 
   // Cached imports (lazy-loaded for tree-shaking)
   private _getReputation?: typeof import("./methods/reputation.js").getReputation;
@@ -98,12 +162,115 @@ export class ILNClient {
   private _getPoolHealth?: typeof import("./methods/insurance.js").getPoolHealth;
   private _getDistributionAccrual?: typeof import("./methods/distribution.js").getDistributionAccrual;
   private _submitBatchTransaction?: typeof import("./methods/batch.js").submitBatchTransaction;
+  private _networkVerified = false;
+  /** Contract IDs a batch may target (configured ILN contracts + extras). */
+  private readonly _pinnedContractIds: ReadonlySet<string>;
 
   constructor(config: ILNClientConfig) {
     this.rpc = new SorobanRpc.Server(config.rpcUrl);
     this.networkPassphrase = config.networkPassphrase;
     this.contractId = config.contractId;
     this.signer = config.signer;
+    this.contracts = {
+      invoiceLiquidity: config.contractId,
+      insurancePool: config.contracts?.insurancePool ?? "",
+      distribution: config.contracts?.distribution ?? "",
+      fundQueue: config.contracts?.fundQueue ?? "",
+      nft: config.contracts?.nft ?? "",
+    };
+    this._pinnedContractIds = new Set(
+      [...Object.values(this.contracts), ...(config.additionalContractIds ?? [])].filter(
+        (id) => typeof id === "string" && id.length > 0
+      )
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Pre-signing guards
+  // --------------------------------------------------------------------------
+
+  /**
+   * Reject any call whose `contractId` is not one of this client's pinned
+   * contracts. Runs before the network check and before the signer is ever
+   * invoked, so a mistyped, stale or attacker-supplied contract ID can never
+   * reach a signature.
+   *
+   * @throws {ValidationError} naming the offending call index and contract ID
+   */
+  private assertPinnedContracts(
+    calls: import("./methods/batch.js").BatchContractCall[]
+  ): void {
+    calls.forEach((call, i) => {
+      if (!this._pinnedContractIds.has(call.contractId)) {
+        throw new ValidationError(
+          `Contract ID mismatch: call #${i} (${call.method}) targets "${call.contractId}", ` +
+            `which is not a contract configured on this client. Configured: ` +
+            `${[...this._pinnedContractIds].join(", ") || "(none)"}. ` +
+            `Add it to \`additionalContractIds\` if it is intentional.`
+        );
+      }
+    });
+  }
+
+  /**
+   * If the signer advertises its own network passphrase (e.g. FreighterSigner),
+   * require it to equal this client's before signing, so a wallet on another
+   * network cannot sign a transaction built for this one.
+   */
+  private assertSignerNetwork(signer: ISigner): void {
+    const signerPassphrase = (signer as { networkPassphrase?: unknown }).networkPassphrase;
+    if (typeof signerPassphrase === "string" && signerPassphrase !== this.networkPassphrase) {
+      throw new Error(
+        `Network mismatch: signer is configured for "${signerPassphrase}" but this client ` +
+          `uses "${this.networkPassphrase}". Refusing to sign.`
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Network verification
+  // --------------------------------------------------------------------------
+
+  /**
+   * Verify that the configured network passphrase matches the RPC endpoint.
+   *
+   * Queries `getNetwork()` on the Soroban RPC to obtain the server's actual
+   * network passphrase and compares it against the passphrase configured in
+   * this client. On mismatch, throws with a clear diagnostic message so the
+   * operator can fix their configuration before submitting any transactions.
+   *
+   * The factory methods are synchronous and do NOT call this. It is run
+   * automatically (once per client, result cached) by `submitBatchTransaction`
+   * before anything is signed; call it yourself after construction to fail
+   * fast on a misconfigured RPC. Read-only methods do not verify the network.
+   * Failure to reach the RPC is also an error (fail closed), never a pass.
+   *
+   * @throws {Error} if the RPC passphrase does not match the configured passphrase
+   *
+   * @example
+   * ```ts
+   * const client = ILNClient.custom({ rpcUrl: "...", networkPassphrase: Networks.TESTNET, contractId: "..." });
+   * await client.verifyNetwork(); // throws if RPC is actually mainnet
+   * ```
+   */
+  async verifyNetwork(): Promise<void> {
+    try {
+      const network = await this.rpc.getNetwork();
+      if (network.passphrase !== this.networkPassphrase) {
+        throw new Error(
+          `Network mismatch: configured passphrase "${this.networkPassphrase}" ` +
+          `does not match the RPC endpoint's passphrase "${network.passphrase}". ` +
+          `You may be pointing a mainnet contract at a testnet RPC (or vice versa).`
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("Network mismatch")) {
+        throw err;
+      }
+      throw new Error(
+        `Failed to verify network passphrase: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -123,22 +290,23 @@ export class ILNClient {
    */
   static testnet(
     signer?: ISigner,
-    options?: { rpcUrl?: string; contractId?: string }
+    options?: { rpcUrl?: string; contractId?: string; contracts?: Partial<ContractAddresses> }
   ): ILNClient {
+    const registry = CONTRACT_REGISTRY.testnet;
     return new ILNClient({
       rpcUrl: options?.rpcUrl ?? TESTNET_RPC_URL,
       networkPassphrase: "Test SDF Network ; September 2015",
-      contractId:
-        options?.contractId ??
-        // Published testnet deployment: the canonical contract ID from
-        // the latest testnet CI/CD deployment. Update here when redeploying.
-        "CCVXGPKFAN374T62PLZAHWIS4UKUVTOYRD72HT36SGWWX7LRD5VFUUJD",
+      contractId: options?.contractId ?? registry.invoiceLiquidity,
+      contracts: { ...registry, ...options?.contracts },
       ...(signer ? { signer } : {}),
     });
   }
 
   /**
    * Create a client pre-configured for Stellar Mainnet (Pubnet).
+   *
+   * Fails loudly if mainnet contract addresses are not yet populated.
+   * Pass `options.contractId` to override the default registry lookup.
    *
    * @param signer   - Optional signer for authenticated methods
    * @param options  - Override defaults (rpcUrl, contractId)
@@ -150,17 +318,22 @@ export class ILNClient {
    */
   static mainnet(
     signer?: ISigner,
-    options?: { rpcUrl?: string; contractId?: string }
+    options?: { rpcUrl?: string; contractId?: string; contracts?: Partial<ContractAddresses> }
   ): ILNClient {
-    // Future-proof: we allow configuring mainnet ahead of deployment
-    // so integrators can test their integration code against the API shape.
+    const registry = CONTRACT_REGISTRY.mainnet;
+    const contractId = options?.contractId ?? registry.invoiceLiquidity;
+    if (!contractId) {
+      throw new Error(
+        "Mainnet contract IDs are not yet populated in the registry. " +
+          "Pass an explicit contractId or contracts option, or wait for " +
+          "mainnet deployment to complete."
+      );
+    }
     return new ILNClient({
       rpcUrl: options?.rpcUrl ?? MAINNET_RPC_URL,
       networkPassphrase: "Public Global Stellar Network ; September 2015",
-      contractId:
-        options?.contractId ??
-        // TODO: replace with actual mainnet contract ID after mainnet deployment
-        "",
+      contractId,
+      contracts: { ...registry, ...options?.contracts },
       ...(signer ? { signer } : {}),
     });
   }
@@ -372,6 +545,11 @@ export class ILNClient {
    * @param calls - Array of contract call specifications
    * @returns Transaction hash submitted to the network
    *
+   * @throws {ValidationError} If any call targets a contract that is not configured on this
+   *   client (`contracts` / `contractId` / `additionalContractIds`) — before anything is signed
+   * @throws {Error} "Network mismatch" if the signer's declared network, or the RPC endpoint's
+   *   passphrase, differs from the client's; or if the RPC cannot be reached to verify it
+   *   (fail closed) — before anything is signed
    * @throws If the batch simulation fails or submission is rejected
    *
    * @example
@@ -395,6 +573,16 @@ export class ILNClient {
   ): Promise<string> {
     if (!this.signer) {
       throw new Error("Batch transaction submission requires a signer");
+    }
+    // Pre-signing guards, cheapest first; none of them touches the signer.
+    //  1. every call targets a pinned contract
+    //  2. the signer's network (if it declares one) matches this client
+    //  3. the RPC endpoint's passphrase matches this client (network call)
+    this.assertPinnedContracts(calls);
+    this.assertSignerNetwork(this.signer);
+    if (!this._networkVerified) {
+      await this.verifyNetwork();
+      this._networkVerified = true;
     }
     if (!this._submitBatchTransaction) {
       this._submitBatchTransaction = (await import("./methods/batch.js")).submitBatchTransaction;
@@ -485,6 +673,10 @@ class ILNSingleton {
 
   async submitBatchTransaction(calls: import("./methods/batch.js").BatchContractCall[]) {
     return this.client.submitBatchTransaction(calls);
+  }
+
+  async verifyNetwork(): Promise<void> {
+    return this.client.verifyNetwork();
   }
 }
 

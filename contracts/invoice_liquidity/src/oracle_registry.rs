@@ -19,14 +19,137 @@
 //! `add_token` are: gated by `require_admin`, with governance driving it via
 //! a cross-contract proposal execution where the ILN contract's stored admin
 //! is the governance contract's own address.
+//!
+//! ─────────────────────────────────────────────────────────────────────────
+//! Registration, removal & feeder-removal invariants (Issue #1190)
+//! ─────────────────────────────────────────────────────────────────────────
+//!
+//! This section is the canonical statement of what registration
+//! (`register_oracle`, `register_token_oracle`, `add_price_source`,
+//! `add_identity_oracle`), removal (`remove_oracle`, `remove_token_oracle`,
+//! `remove_price_source`, `remove_identity_oracle`), quorum configuration
+//! (`set_identity_quorum`) and the health/staleness machinery MUST preserve
+//! about *verified prices* (`get_verified_price`) and the funding gate. It
+//! documents *observed* behaviour of this implementation (each claim is backed
+//! by a code path or a compiled test) and separates it from residual risk that
+//! is not (and cannot be) enforced on-chain. Any change to these entry points
+//! MUST keep this list true or update it deliberately.
+//!
+//! ## List separation (why registration/removal of feeders cannot alter prices)
+//!
+//! * Three independent registries live on three distinct `DataKey`s and never
+//!   alias: the single-oracle resolution chain
+//!   `OracleRegistry(feed)` / `TokenOracle(feed, token)` (the boolean Identity
+//!   gate), the multi-source `PriceSources(feed)` list (the **only** input to
+//!   `get_verified_price`), and the `IdentityOracles(feed)` quorum list (the
+//!   **only** input to `check_identity_quorum`).
+//! * `register_oracle` / `remove_oracle` / `register_token_oracle` /
+//!   `remove_token_oracle` / `add_identity_oracle` / `remove_identity_oracle` /
+//!   `set_identity_quorum` therefore cannot add, remove or reorder a price
+//!   source: `get_price_sources` and `get_verified_price` are a pure function
+//!   of `PriceSources(feed)` alone. Only `add_price_source` /
+//!   `remove_price_source` change verified prices, and both are admin-gated.
+//! * Symmetrically, `add_price_source` / `remove_price_source` /
+//!   `set_max_price_deviation_bps` do not touch any Identity feeder list, so
+//!   they cannot change the funding gate's quorum decision.
+//!
+//! ## Registration (a rogue feeder cannot join without admin)
+//!
+//! * Every mutating entry point begins with `require_admin()` and fails
+//!   `Unauthorized` before any write, and is further gated by
+//!   `check_rate_limit(.., DEFAULT_RATE_LIMIT_LEDGERS)`. In production the
+//!   stored admin is the governance contract, so each change is a proposal.
+//! * `register_oracle` / `register_token_oracle` additionally perform an
+//!   interface-version handshake (`verify_oracle_interface_version`), rejecting
+//!   an incompatible/absent implementation with `IncompatibleInterfaceVersion`.
+//! * `add_price_source` / `add_identity_oracle` deliberately do **not**
+//!   handshake — sources and feeders are queried dynamically and
+//!   non-panicking, so an incompatible/inert member can only *fail to
+//!   contribute*, never force a result. Both are idempotent (re-adding an
+//!   existing member is a no-op) and bounded per feed
+//!   (`MAX_PRICE_SOURCES_PER_FEED` → `TooManyPriceSources`;
+//!   `MAX_IDENTITY_ORACLES_PER_FEED` → `TooManyIdentityOracles`).
+//!
+//! ## Removal (cannot silently weaken a gate)
+//!
+//! * Removal entry points are unconditional: removing an address that isn't
+//!   registered is a successful no-op (the list/registration is rewritten
+//!   without it) and still emits the `*_removed` event.
+//! * `remove_oracle` / `remove_token_oracle` clear a resolution-chain entry, so
+//!   resolution falls through to the next priority level — or to *unconfigured*
+//!   (the legacy fail-open path) if nothing remains.
+//! * `remove_identity_oracle` **does not re-validate the configured quorum**
+//!   against the remaining list, so removal can leave
+//!   `get_identity_quorum() > get_identity_oracles().len()` — an unreachable
+//!   threshold. This is **fail-closed**, not a bypass: the gate can never reach
+//!   the threshold, so funding fails `PayerUnverified` until governance removes
+//!   feeders down to a reachable set or lowers the quorum. The condition is
+//!   observable via `OracleStatusView.identity_quorum` vs `identity_oracles.len()`
+//!   and via `check_identity_quorum_health`.
+//! * `remove_price_source` shrinks the sample `get_verified_price` reads: a feed
+//!   dropped to zero sources returns `NoPriceSource` (fail-closed), and to one
+//!   source returns that source unchecked (the documented single-source risk).
+//!   Removing sources can never make a price *more* authoritative.
+//!
+//! ## Stale data (cannot set a verified price)
+//!
+//! * `get_verified_price` passes `require_healthy_price_feed` first: an open
+//!   circuit breaker → `OracleCircuitOpen`; a recorded stale snapshot →
+//!   `OracleDataStale`. Both fail closed before any source is read.
+//! * Freshness is the single shared predicate `is_oracle_data_stale`
+//!   (`age >= max_age`, with future-dated timestamps treated as stale and
+//!   `max_age == 0` disabling the check), also used by `record_oracle_health`
+//!   and the quorum gate, so the recorded snapshot and a gate decision cannot
+//!   disagree about freshness.
+//!
+//! ## Rogue feeders (cannot alter verified prices)
+//!
+//! * A rogue Identity feeder can be added only by admin; once present it
+//!   affects only the Identity gate, never `get_verified_price` (separate list).
+//! * In the quorum gate, a feeder that reverts/traps/returns an undecodable
+//!   payload degrades to `FeederHealth::Unreachable` via the non-panicking
+//!   `try_invoke_contract` — "no opinion", which can never *satisfy* the
+//!   quorum. Disagreement (fewer than `N` agree) fails closed
+//!   `PayerUnverified` and emits `OracleFeederDisagreement`.
+//! * A rogue *price* source (admin-registered) is bounded by the median +
+//!   `get_max_price_deviation_bps()` outlier filter, and its exclusion emits
+//!   `PriceOutlierRejected`; with only one source it is trusted unchecked (the
+//!   documented accepted risk).
+//!
+//! ## Residual risk (verified vs. not enforced on-chain)
+//!
+//! * Single-source price feeds are trusted unchecked — cross-source protection
+//!   needs ≥2 independent sources (≥3 to single out one outlier). Not
+//!   enforceable in this module.
+//! * A compromised **majority** of Identity feeders satisfies the quorum and is
+//!   indistinguishable on-chain from honest agreement; remediation is the
+//!   admin-governance `remove_identity_oracle` action, not an on-chain rule.
+//! * After removal, a stale `OracleCircuitTripped` flag can persist if a tripped
+//!   oracle is replaced without `reset_oracle_circuit`; funding behaviour is
+//!   still correct (the replacement is never the excluded address), only the
+//!   flag is stale — see `resolve_oracle_for_verification`.
+//! * `DataKey::MinPriceQuorum` is declared in `storage.rs` but no entry point in
+//!   this module reads or writes it (out of scope for #1190) — it has no effect
+//!   on `get_verified_price` today.
+//!
+//! Verified (compiled) by: `tests_oracle_registry.rs` (the `test_1190_*` and
+//! `test_1054_*` suites) and `tests_price_deviation.rs` (the `test_1190_*`
+//! suite and the price-source CRUD suite). See `docs/oracle-design.md`
+//! § "Registration, Removal & Feeder-Removal Invariants (Issue #1190)".
+//! ─────────────────────────────────────────────────────────────────────────
 
 use soroban_sdk::{contracttype, vec, Address, Env, IntoVal, Symbol};
 
-use crate::access::require_admin;
+use crate::access::{check_rate_limit, require_admin};
+use crate::constants::{
+    DEFAULT_RATE_LIMIT_LEDGERS, MAX_IDENTITY_ORACLES_PER_FEED, MAX_PRICE_SOURCES_PER_FEED,
+};
 use crate::errors::ContractError;
 use crate::events::{
-    OracleCircuitReset, OracleCircuitTripped, OracleHealthRecorded, OracleRegistered,
-    OracleUnregistered, PriceOutlierRejected, PriceSourceAdded, PriceSourceRemoved,
+    IdentityOracleAdded, IdentityOracleRemoved, OracleCircuitRecovered, OracleCircuitReset,
+    OracleCircuitTripped, OracleDataStaleRejected, OracleFeederDisagreement, OracleHealthRecorded,
+    OracleRegistered, OracleUnregistered, ParameterUpdated, PriceOutlierRejected, PriceSourceAdded,
+    PriceSourceRemoved, TwapEnabledForFeed, TwapInsufficientData, TwapWindowUpdated,
 };
 use crate::oracle_interface::{OracleClient, ORACLE_INTERFACE_VERSION};
 use crate::storage::DataKey;
@@ -38,6 +161,51 @@ use crate::OracleVerificationResponse;
 /// chain (or is rejected if nothing else resolves) until governance calls
 /// `reset_oracle_circuit`.
 pub const MAX_CONSECUTIVE_STALE_QUERIES: u32 = 3;
+
+/// Issue #1053 — maximum number of *consecutive* duplicate oracle updates
+/// (the same oracle re-serving an identical `data_timestamp`, i.e. no
+/// advancement) that oracle-gated funding will accept before rejecting with
+/// `OracleDuplicateUpdate`.
+///
+/// Bounds duplicate update frequency: an oracle that has stopped advancing
+/// would otherwise keep producing non-stale responses (a re-served timestamp
+/// stays within the freshness window) and keep resetting the consecutive
+/// stale streak, so the circuit breaker never trips and funding stays open on
+/// data that is no longer live. Mirrors [`MAX_CONSECUTIVE_STALE_QUERIES`].
+pub const MAX_CONSECUTIVE_DUPLICATE_UPDATES: u32 = 3;
+
+/// Issue #1048 — number of consecutive *healthy* (fresh, timestamp-advancing)
+/// observations the oracle that tripped the circuit breaker must serve before
+/// the breaker auto-recovers (half-open → closed). Mirrors
+/// [`MAX_CONSECUTIVE_STALE_QUERIES`]: recovery takes at least as many healthy
+/// observations as the trip took stale ones. A single fresh query is never
+/// enough (see [`maybe_recover_oracle_circuit`]).
+pub const CIRCUIT_RECOVERY_HEALTHY_OBSERVATIONS: u32 = 3;
+
+/// Issue #1048 — minimum number of ledgers that must elapse between the first
+/// healthy observation of a recovery streak and the auto-close. Together with
+/// [`CIRCUIT_RECOVERY_HEALTHY_OBSERVATIONS`] this makes recovery a *sustained*
+/// property (a proven-stable oracle over a real time window) rather than a
+/// single lucky poll, so a flapping oracle can't recover within one tick.
+pub const CIRCUIT_RECOVERY_MIN_LEDGERS: u64 = 120;
+
+/// Issue #1048: half-open recovery bookkeeping for a tripped circuit breaker.
+/// Records which oracle tripped the breaker (only *that* oracle may auto-recover
+/// it) and the progress of the current healthy-observation streak.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircuitRecoveryState {
+    /// The oracle whose staleness tripped the breaker. A *different* (even
+    /// healthy) oracle cannot auto-recover this breaker — see
+    /// [`maybe_recover_oracle_circuit`].
+    pub tripped_oracle: Address,
+    /// Consecutive healthy observations served by `tripped_oracle` since the
+    /// streak began. Reset to 0 by any unhealthy observation.
+    pub consecutive_healthy: u32,
+    /// Ledger of the first healthy observation of the current streak
+    /// (`0` = no streak in progress).
+    pub first_healthy_ledger: u64,
+}
 
 /// The kind of off-chain data an oracle provides.
 #[contracttype]
@@ -72,6 +240,12 @@ pub struct OracleHealthStatus {
     /// Number of consecutive queries (across calls) that returned stale
     /// data. Resets to 0 on a fresh (non-stale) response.
     pub consecutive_stale_count: u32,
+    /// Issue #1053: number of consecutive queries where the *same* oracle
+    /// re-served an identical `last_data_timestamp` — a duplicate update with
+    /// no advancement. Resets to 0 the moment the timestamp advances or
+    /// resolution falls back to a different oracle. Bounding this is what
+    /// stops a "frozen" oracle from standing in for live verification.
+    pub consecutive_duplicate_count: u32,
 }
 
 /// Register (or update) the default oracle for `feed_type`. Applies to every
@@ -88,6 +262,7 @@ pub fn register_oracle(
     oracle: Address,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "register_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
     let version = verify_oracle_interface_version(env, &oracle)?;
     env.storage()
         .instance()
@@ -113,6 +288,7 @@ pub fn register_oracle(
 /// Access: Admin only.
 pub fn remove_oracle(env: &Env, feed_type: OracleFeedType) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "remove_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
     env.storage()
         .instance()
         .remove(&DataKey::OracleRegistry(feed_type));
@@ -140,6 +316,7 @@ pub fn register_token_oracle(
     oracle: Address,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "register_token_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
     let version = verify_oracle_interface_version(env, &oracle)?;
     env.storage()
         .persistent()
@@ -169,6 +346,7 @@ pub fn remove_token_oracle(
     token: Address,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "remove_token_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
     env.storage()
         .persistent()
         .remove(&DataKey::TokenOracle(feed_type, token.clone()));
@@ -215,6 +393,124 @@ pub fn get_oracle_for_token(
     resolve_oracle(&env, feed_type, &token)
 }
 
+/// Whether oracle data timestamped `data_timestamp` (a ledger sequence) is
+/// stale relative to `current_ledger`, given `max_age_ledgers`.
+///
+/// Staleness is `age >= max_age_ledgers`, where `age = current_ledger -
+/// data_timestamp`; `max_age_ledgers == 0` disables the check entirely (the
+/// governance escape hatch).
+///
+/// Issue #1050 — a `data_timestamp` *ahead* of `current_ledger` is treated as
+/// stale, not as age 0. Plain saturating subtraction maps every future
+/// timestamp onto the freshest possible reading, so an oracle (or a buggy one)
+/// reporting an arbitrarily large timestamp would defeat the freshness bound
+/// on every subsequent ledger. Rejecting the future region makes the bound hold
+/// across the full ledger range, including the boundary where the data
+/// timestamp first overtakes the current ledger sequence.
+///
+/// This is the single source of truth for the ledger-based freshness rule; both
+/// `fund_invoice`'s gate and `record_oracle_health` call it so the funding
+/// decision and the recorded health snapshot can never disagree.
+pub fn is_oracle_data_stale(
+    current_ledger: u32,
+    data_timestamp: u32,
+    max_age_ledgers: u64,
+) -> bool {
+    if max_age_ledgers == 0 {
+        return false;
+    }
+    if data_timestamp > current_ledger {
+        return true;
+    }
+    (current_ledger as u64).saturating_sub(data_timestamp as u64) >= max_age_ledgers
+}
+
+/// Whether `data_timestamp` *regresses* relative to the most recently recorded
+/// health snapshot for the same `oracle` on this `feed_type` + `token`.
+///
+/// Issue #1052 — an oracle's reported data timestamp must be monotonically
+/// non-decreasing. `record_oracle_health` persists the last timestamp seen per
+/// (feed type, token); a later response from the *same* oracle carrying a
+/// **smaller** timestamp is a regression — replayed or rolled-back data — and
+/// the funding gate rejects it with `OracleTimestampRegression`. Together with
+/// [`is_oracle_data_stale`] (which rejects *future*-dated data), an accepted
+/// response must therefore lie in `[last_recorded, current_ledger]`.
+///
+/// Equal timestamps are allowed (non-decreasing, not strictly increasing): a
+/// re-read of the same data is not a regression.
+///
+/// A regression is only meaningful against the *same* oracle's timeline, so a
+/// snapshot recorded for a different oracle address is ignored (resolution may
+/// have fallen back to another oracle). Returns `false` when no snapshot exists
+/// yet — there is no baseline to regress from.
+///
+/// Note: the funding gate records health only on success, and a rejected call
+/// rolls its writes back, so a regression observed through funding never lowers
+/// the baseline. A regression observed through the never-erroring
+/// `check_oracle_health` is recorded as-is for monitoring.
+pub fn is_oracle_data_timestamp_regression(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+    oracle: &Address,
+    data_timestamp: u32,
+) -> bool {
+    let key = DataKey::OracleHealth(feed_type, token.clone());
+    match env
+        .storage()
+        .persistent()
+        .get::<DataKey, OracleHealthStatus>(&key)
+    {
+        Some(prev) => prev.oracle == *oracle && data_timestamp < prev.last_data_timestamp,
+        None => false,
+    }
+}
+
+/// Whether `data_timestamp` is a *duplicate* oracle update that pushes the
+/// consecutive duplicate streak past [`MAX_CONSECUTIVE_DUPLICATE_UPDATES`] —
+/// i.e. the same oracle has already re-served this identical timestamp enough
+/// times in a row that the funding gate should reject the next one.
+///
+/// Issue #1053 — [`is_oracle_data_timestamp_regression`] forbids a timestamp
+/// going *backwards* but deliberately allows an *equal* one (non-decreasing).
+/// Nothing there stops an oracle from standing still: an oracle that stops
+/// advancing and re-serves the same value would keep producing non-stale
+/// responses (within the freshness window) and keep resetting the
+/// consecutive-stale streak, so the circuit breaker never trips and funding
+/// stays open on data that is no longer live. This predicate bounds that.
+///
+/// Meaningful only against the *same* oracle (resolution may fail over to a
+/// different oracle, whose own timeline starts clean) — a snapshot recorded
+/// for another address is ignored. Returns `false` when no snapshot exists.
+///
+/// Same rollback property as the regression check: a rejected `fund_invoice`
+/// rolls its health write back, so a rejected duplicate never advances the
+/// streak — the gate stays shut until the oracle actually advances its
+/// timestamp (or governance changes the resolved oracle). A duplicate
+/// observed through the never-erroring `check_oracle_health` is recorded
+/// as-is for monitoring.
+pub fn is_oracle_data_duplicate_update(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+    oracle: &Address,
+    data_timestamp: u32,
+) -> bool {
+    let key = DataKey::OracleHealth(feed_type, token.clone());
+    match env
+        .storage()
+        .persistent()
+        .get::<DataKey, OracleHealthStatus>(&key)
+    {
+        Some(prev) => {
+            prev.oracle == *oracle
+                && data_timestamp == prev.last_data_timestamp
+                && prev.consecutive_duplicate_count >= MAX_CONSECUTIVE_DUPLICATE_UPDATES
+        }
+        None => false,
+    }
+}
+
 /// Record a health snapshot for the oracle that served `feed_type` + `token`
 /// at the current ledger, given the data timestamp it returned and the max
 /// age threshold that was applied.
@@ -238,7 +534,9 @@ pub fn record_oracle_health(
 ) {
     let current_ledger = env.ledger().sequence();
     let age = (current_ledger as u64).saturating_sub(data_timestamp as u64);
-    let is_stale = max_age_ledgers > 0 && age >= max_age_ledgers;
+    // Note: `age` is the saturating distance (0 for future-dated data), while
+    // `is_stale` treats the future region as stale — see `is_oracle_data_stale`.
+    let is_stale = is_oracle_data_stale(current_ledger, data_timestamp, max_age_ledgers);
 
     let key = DataKey::OracleHealth(feed_type, token.clone());
     let previous: Option<OracleHealthStatus> = env.storage().persistent().get(&key);
@@ -254,6 +552,17 @@ pub fn record_oracle_health(
         _ => 0,
     };
 
+    // Issue #1053: consecutive duplicate (identical-timestamp) update streak
+    // for the same oracle — bounds duplicate update frequency. A duplicate is
+    // an *unchanged* `data_timestamp` from the same oracle; the first read
+    // (no snapshot) and any advance/fallback reset the streak to 0.
+    let consecutive_duplicate_count = match &previous {
+        Some(prev) if prev.oracle == *oracle && data_timestamp == prev.last_data_timestamp => {
+            prev.consecutive_duplicate_count.saturating_add(1)
+        }
+        _ => 0,
+    };
+
     let status = OracleHealthStatus {
         oracle: oracle.clone(),
         last_checked_ledger: current_ledger,
@@ -261,6 +570,7 @@ pub fn record_oracle_health(
         last_data_age_ledgers: age,
         is_stale,
         consecutive_stale_count,
+        consecutive_duplicate_count,
     };
     env.storage().persistent().set(&key, &status);
 
@@ -275,6 +585,7 @@ pub fn record_oracle_health(
             is_stale,
             last_data_age_ledgers: age,
             consecutive_stale_count,
+            consecutive_duplicate_count,
         },
     );
 
@@ -292,6 +603,17 @@ pub fn record_oracle_health(
     if is_stale && consecutive_stale_count >= MAX_CONSECUTIVE_STALE_QUERIES && !already_tripped {
         let circuit_key = DataKey::OracleCircuitTripped(feed_type, token.clone());
         env.storage().persistent().set(&circuit_key, &true);
+        // Issue #1048: start half-open recovery bookkeeping, pinning the
+        // breaker to the oracle that just tripped it so that only *that*
+        // oracle's later sustained health can auto-recover it.
+        env.storage().persistent().set(
+            &DataKey::OracleCircuitRecovery(feed_type, token.clone()),
+            &CircuitRecoveryState {
+                tripped_oracle: oracle.clone(),
+                consecutive_healthy: 0,
+                first_healthy_ledger: 0,
+            },
+        );
         env.events().publish(
             (
                 soroban_sdk::Symbol::new(env, "oracle_circuit_tripped"),
@@ -304,11 +626,126 @@ pub fn record_oracle_health(
             },
         );
     }
+
+    // Issue #1048: if the breaker is currently tripped, let a sustained run of
+    // healthy observations from the tripping oracle auto-recover it. No-op
+    // (and no storage cost) when the breaker is closed.
+    maybe_recover_oracle_circuit(
+        env,
+        feed_type,
+        token,
+        oracle,
+        is_stale,
+        data_timestamp,
+        &previous,
+        current_ledger,
+    );
+}
+
+/// Issue #1048 — half-open auto-recovery for a tripped circuit breaker.
+///
+/// Called from [`record_oracle_health`] after each observation. When the
+/// breaker for `feed_type` + `token` is tripped, this advances a recovery
+/// streak whenever the *tripping* oracle serves a **healthy** response —
+/// defined as fresh (`!is_stale`) **and** timestamp-advancing since that
+/// oracle's previous observation (so a frozen/replayed value never counts).
+/// Any unhealthy observation resets the streak to 0. Once the streak reaches
+/// [`CIRCUIT_RECOVERY_HEALTHY_OBSERVATIONS`] and spans at least
+/// [`CIRCUIT_RECOVERY_MIN_LEDGERS`] ledgers, the breaker is cleared and
+/// `oracle_circuit_recovered` is emitted.
+///
+/// Safety properties (preserving the anti-flapping design):
+///   * A **single** fresh query can never recover — the streak and the ledger
+///     window both have to be satisfied.
+///   * Only the oracle that *caused* the trip can recover it; a different
+///     (even healthy) oracle observed in the meantime does not clear this
+///     breaker, so the previously-tripped oracle isn't silently re-trusted.
+///   * A missing recovery record (e.g. a breaker tripped before this feature
+///     existed) fails safe: no auto-recovery, the admin `reset_oracle_circuit`
+///     is still required.
+///
+/// Deliberately does **not** run from `fund_invoice`'s gated path: while the
+/// breaker is open that path rejects before querying the oracle, so recovery
+/// is driven by the permissionless, never-erroring `check_oracle_health`
+/// (keepers/monitors), whose writes commit.
+#[allow(clippy::too_many_arguments)]
+fn maybe_recover_oracle_circuit(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+    oracle: &Address,
+    is_stale: bool,
+    data_timestamp: u32,
+    previous: &Option<OracleHealthStatus>,
+    current_ledger: u32,
+) {
+    if !is_oracle_circuit_tripped(env, feed_type, token) {
+        return;
+    }
+    let recovery_key = DataKey::OracleCircuitRecovery(feed_type, token.clone());
+    let mut state: CircuitRecoveryState = match env.storage().persistent().get(&recovery_key) {
+        Some(s) => s,
+        // Fail safe: no record of who tripped → no auto-recovery.
+        None => return,
+    };
+    // Only the oracle that tripped the breaker can recover it.
+    if state.tripped_oracle != *oracle {
+        return;
+    }
+
+    // Healthy = fresh AND the oracle actually advanced its timestamp since its
+    // own previous observation (a re-served value is not evidence of recovery).
+    let advanced = match previous {
+        Some(prev) if prev.oracle == *oracle => data_timestamp > prev.last_data_timestamp,
+        _ => true,
+    };
+    let healthy = !is_stale && advanced;
+
+    if !healthy {
+        if state.consecutive_healthy != 0 || state.first_healthy_ledger != 0 {
+            state.consecutive_healthy = 0;
+            state.first_healthy_ledger = 0;
+            env.storage().persistent().set(&recovery_key, &state);
+        }
+        return;
+    }
+
+    if state.consecutive_healthy == 0 {
+        state.first_healthy_ledger = current_ledger as u64;
+    }
+    state.consecutive_healthy = state.consecutive_healthy.saturating_add(1);
+    let elapsed = (current_ledger as u64).saturating_sub(state.first_healthy_ledger);
+
+    if state.consecutive_healthy >= CIRCUIT_RECOVERY_HEALTHY_OBSERVATIONS
+        && elapsed >= CIRCUIT_RECOVERY_MIN_LEDGERS
+    {
+        env.storage().persistent().remove(&recovery_key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::OracleCircuitTripped(feed_type, token.clone()));
+        env.events().publish(
+            (
+                soroban_sdk::Symbol::new(env, "oracle_circuit_recovered"),
+                feed_type,
+            ),
+            OracleCircuitRecovered {
+                feed_type,
+                token: token.clone(),
+                healthy_observations: state.consecutive_healthy,
+                elapsed_ledgers: elapsed,
+            },
+        );
+        return;
+    }
+
+    env.storage().persistent().set(&recovery_key, &state);
 }
 
 /// Whether the oracle circuit breaker for `feed_type` + `token` is
-/// currently tripped. Sticky — sees only `reset_oracle_circuit`, never a
-/// fresh query, per Issue requirement to avoid flapping.
+/// currently tripped. Cleared either by the governance-gated
+/// `reset_oracle_circuit` fast path or by the Issue #1048 half-open
+/// auto-recovery (a sustained run of healthy observations from the tripping
+/// oracle) — never by a single fresh query, per the anti-flapping requirement.
 pub fn is_oracle_circuit_tripped(env: &Env, feed_type: OracleFeedType, token: &Address) -> bool {
     env.storage()
         .persistent()
@@ -316,12 +753,27 @@ pub fn is_oracle_circuit_tripped(env: &Env, feed_type: OracleFeedType, token: &A
         .unwrap_or(false)
 }
 
+/// Issue #1048: the current half-open recovery progress for a tripped circuit
+/// breaker at `feed_type` + `token`, or `None` when nothing is recovering
+/// (breaker closed, or an already-tripped breaker with no recovery record).
+/// Read-only view for operations/monitoring so a stuck recovery is observable.
+pub fn get_circuit_recovery_state(
+    env: Env,
+    feed_type: OracleFeedType,
+    token: Address,
+) -> Option<CircuitRecoveryState> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::OracleCircuitRecovery(feed_type, token))
+}
+
 /// Governance-gated reset of a tripped oracle circuit breaker. Requires an
-/// explicit call — there is no automatic recovery on a single fresh query,
-/// so a flapping oracle can't quietly resume being trusted without someone
-/// (governance, in production, via the admin=governance-contract
-/// convention used throughout this registry) affirmatively deciding it's
-/// safe again.
+/// explicit call and is the fast path; since Issue #1048 a breaker also
+/// auto-recovers after the tripping oracle demonstrates a sustained run of
+/// healthy observations (see [`maybe_recover_oracle_circuit`]). This clears
+/// both the tripped flag and any in-progress recovery bookkeeping, so a
+/// flapping oracle can't quietly resume being trusted without either this
+/// affirmative call or a proven recovery window.
 ///
 /// Access: Admin only.
 pub fn reset_oracle_circuit(
@@ -330,9 +782,15 @@ pub fn reset_oracle_circuit(
     token: Address,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "reset_oracle_circuit", DEFAULT_RATE_LIMIT_LEDGERS)?;
     env.storage()
         .persistent()
         .remove(&DataKey::OracleCircuitTripped(feed_type, token.clone()));
+    // Issue #1048: drop any half-open recovery progress too, so a later
+    // re-trip starts from a clean streak.
+    env.storage()
+        .persistent()
+        .remove(&DataKey::OracleCircuitRecovery(feed_type, token.clone()));
     env.events().publish(
         (
             soroban_sdk::Symbol::new(env, "oracle_circuit_reset"),
@@ -545,6 +1003,13 @@ pub const DEFAULT_MAX_PRICE_DEVIATION_BPS: u32 = 500;
 /// simply excluded from the sample at query time (see `query_price`)
 /// rather than rejected at registration.
 ///
+/// Issue #1064: the per-feed source list is capped at
+/// `MAX_PRICE_SOURCES_PER_FEED` — a genuinely new source is rejected with
+/// `TooManyPriceSources` once the feed is full. This bounds the number of
+/// `PriceOutlierRejected` events `get_verified_price` can emit in a single
+/// invocation (one per deviating source), which was previously unbounded
+/// because the list itself was.
+///
 /// Access: Admin only (governance-controlled via the same
 /// admin=governance-contract convention used throughout this registry).
 pub fn add_price_source(
@@ -553,6 +1018,7 @@ pub fn add_price_source(
     oracle: Address,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "add_price_source", DEFAULT_RATE_LIMIT_LEDGERS)?;
     let key = DataKey::PriceSources(feed_type);
     let mut sources: soroban_sdk::Vec<Address> = env
         .storage()
@@ -560,6 +1026,12 @@ pub fn add_price_source(
         .get(&key)
         .unwrap_or_else(|| soroban_sdk::Vec::new(env));
     if !sources.iter().any(|existing| existing == oracle) {
+        // Issue #1064: bound the per-feed source list. Only a genuinely new
+        // source can push the list past the cap — re-registering an existing
+        // one stays a no-op so idempotency is preserved.
+        if sources.len() >= MAX_PRICE_SOURCES_PER_FEED {
+            return Err(ContractError::TooManyPriceSources);
+        }
         sources.push_back(oracle.clone());
         env.storage().instance().set(&key, &sources);
     }
@@ -583,6 +1055,7 @@ pub fn remove_price_source(
     oracle: Address,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "remove_price_source", DEFAULT_RATE_LIMIT_LEDGERS)?;
     let key = DataKey::PriceSources(feed_type);
     let sources: soroban_sdk::Vec<Address> = env
         .storage()
@@ -623,6 +1096,11 @@ pub fn get_price_sources(env: Env, feed_type: OracleFeedType) -> soroban_sdk::Ve
 /// Access: Admin only.
 pub fn set_max_price_deviation_bps(env: &Env, bps: u32) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(
+        env,
+        "set_max_price_deviation_bps",
+        DEFAULT_RATE_LIMIT_LEDGERS,
+    )?;
     if bps == 0 || bps > 10_000 {
         return Err(ContractError::InvalidAmount);
     }
@@ -640,11 +1118,722 @@ pub fn get_max_price_deviation_bps(env: Env) -> u32 {
         .unwrap_or(DEFAULT_MAX_PRICE_DEVIATION_BPS)
 }
 
+// ── Issue #1047: multi-oracle Identity quorum ─────────────────────────────
+//
+// Before this, `fund_invoice`'s payer-verification gate resolved a *single*
+// `Identity` oracle through the priority chain and trusted its boolean
+// outright. A single compromised or mistaken feeder could therefore mint
+// funding eligibility on its own, and there was no place for a second feeder
+// to be consulted — or for disagreement between feeders to be observed at all.
+//
+// This adds an opt-in, governance-controlled set of Identity oracles per feed
+// type. When the set is non-empty, `fund_invoice` queries *all* of them and
+// requires at least `get_identity_quorum()` of them to agree the payer is
+// verified (with fresh data) before funding proceeds; if they disagree — fewer
+// than the configured quorum agree, or too few respond fresh — the call fails
+// closed as `PayerUnverified` and an `OracleFeederDisagreement` event is
+// emitted. An empty set preserves the prior single-oracle behavior exactly.
+//
+// The `OracleInterface` contract is deliberately unchanged: each feeder is an
+// independent deployment of the same `get_payer_data` interface, so no ABI or
+// interface-version bump is required.
+
+/// Default number of registered Identity oracles that must agree before
+/// oracle-gated funding proceeds, when governance has not set an explicit
+/// quorum via `set_identity_quorum`.
+///
+/// `1` keeps the multi-oracle list a strict superset of the prior single-oracle
+/// behavior: an operator who registers feeders but never widens the threshold
+/// still only needs one agreement. Operators relying on the list for
+/// disagreement safety should call `set_identity_quorum` with the agreement
+/// level they actually require (e.g. a majority of the registered feeders).
+pub const DEFAULT_IDENTITY_QUORUM: u32 = 1;
+
+/// Add `oracle` to `feed_type`'s Identity-oracle quorum list, consulted by
+/// `fund_invoice`'s oracle-gated path together with the other registered
+/// Identity oracles.
+///
+/// Idempotent: re-adding an already-registered oracle is a no-op (so the
+/// per-feed cap can't be reached by re-registering the same address). The
+/// list is bounded by [`MAX_IDENTITY_ORACLES_PER_FEED`]; a genuinely new oracle
+/// once the list is full is rejected with `TooManyIdentityOracles`.
+///
+/// Unlike `register_oracle`, this performs no interface-version handshake —
+/// feeders are queried dynamically via `try_invoke_contract` at funding time
+/// and a non-responding/incompatible feeder simply fails to contribute an
+/// agreement (it can never *force* verification).
+///
+/// Access: Admin only (governance-controlled via the same
+/// admin=governance-contract convention used throughout this registry).
+pub fn add_identity_oracle(
+    env: &Env,
+    feed_type: OracleFeedType,
+    oracle: Address,
+) -> Result<(), ContractError> {
+    require_admin(env)?;
+    check_rate_limit(env, "add_identity_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
+    let key = DataKey::IdentityOracles(feed_type);
+    let mut oracles: soroban_sdk::Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&key)
+        .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+    if !oracles.iter().any(|existing| existing == oracle) {
+        // Issue #1047: bound the per-feed Identity-oracle list. Only a
+        // genuinely new oracle can push the list past the cap — re-adding an
+        // existing one stays a no-op so idempotency is preserved.
+        if oracles.len() >= MAX_IDENTITY_ORACLES_PER_FEED {
+            return Err(ContractError::TooManyIdentityOracles);
+        }
+        oracles.push_back(oracle.clone());
+        env.storage().instance().set(&key, &oracles);
+    }
+    env.events().publish(
+        (
+            soroban_sdk::Symbol::new(env, "identity_oracle_added"),
+            feed_type,
+        ),
+        IdentityOracleAdded { feed_type, oracle },
+    );
+    Ok(())
+}
+
+/// Remove `oracle` from `feed_type`'s Identity-oracle quorum list. A no-op if
+/// it wasn't registered.
+///
+/// Access: Admin only.
+pub fn remove_identity_oracle(
+    env: &Env,
+    feed_type: OracleFeedType,
+    oracle: Address,
+) -> Result<(), ContractError> {
+    require_admin(env)?;
+    check_rate_limit(env, "remove_identity_oracle", DEFAULT_RATE_LIMIT_LEDGERS)?;
+    let key = DataKey::IdentityOracles(feed_type);
+    let oracles: soroban_sdk::Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&key)
+        .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+    let mut remaining: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
+    for existing in oracles.iter() {
+        if existing != oracle {
+            remaining.push_back(existing);
+        }
+    }
+    env.storage().instance().set(&key, &remaining);
+    env.events().publish(
+        (
+            soroban_sdk::Symbol::new(env, "identity_oracle_removed"),
+            feed_type,
+        ),
+        IdentityOracleRemoved { feed_type, oracle },
+    );
+    Ok(())
+}
+
+/// The currently registered Identity oracles for `feed_type` (empty if none).
+pub fn get_identity_oracles(env: Env, feed_type: OracleFeedType) -> soroban_sdk::Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::IdentityOracles(feed_type))
+        .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+}
+
+/// Set the number of registered Identity oracles that must agree the payer is
+/// verified before oracle-gated funding proceeds (the `N` in `N`-of-`M`).
+///
+/// Rejects `0` (a threshold no agreement can ever reach meaningfully) and any
+/// value above [`MAX_IDENTITY_ORACLES_PER_FEED`] (more agreement than the list
+/// can ever hold) with `InvalidIdentityQuorum`.
+///
+/// Access: Admin only.
+pub fn set_identity_quorum(env: &Env, quorum: u32) -> Result<(), ContractError> {
+    require_admin(env)?;
+    check_rate_limit(env, "set_identity_quorum", DEFAULT_RATE_LIMIT_LEDGERS)?;
+    if quorum == 0 || quorum > MAX_IDENTITY_ORACLES_PER_FEED {
+        return Err(ContractError::InvalidIdentityQuorum);
+    }
+    let old_quorum = get_identity_quorum(env.clone());
+    env.storage()
+        .instance()
+        .set(&DataKey::IdentityQuorum, &quorum);
+
+    // Audit (docs/event-topic-audit.md, docs/events.md): the quorum changes
+    // who can unblock oracle-gated funding, so the change must be observable.
+    // Emitted with the shared `parameter_updated` topic, discriminated by
+    // `param_name = "identity_quorum"`, exactly like the other governance knobs.
+    // `require_admin` above guarantees an admin exists.
+    if let Some(updated_by) = crate::storage::get_admin(env) {
+        let pn = Symbol::new(env, "identity_quorum");
+        env.events().publish(
+            (
+                Symbol::new(env, "parameter_updated"),
+                pn.clone(),
+                updated_by.clone(),
+            ),
+            ParameterUpdated {
+                param_name: pn,
+                old_value: old_quorum as i128,
+                new_value: quorum as i128,
+                updated_by,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// The currently configured Identity verification quorum. Defaults to
+/// [`DEFAULT_IDENTITY_QUORUM`] until governance sets one.
+pub fn get_identity_quorum(env: Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::IdentityQuorum)
+        .unwrap_or(DEFAULT_IDENTITY_QUORUM)
+}
+
+/// Outcome of [`check_identity_quorum`], used by `fund_invoice`'s
+/// oracle-gated payer-verification path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdentityQuorumOutcome {
+    /// No Identity oracle is registered in the quorum list — the caller must
+    /// fall back to the pre-#1047 single-oracle resolution chain, preserving
+    /// existing behavior.
+    NotConfigured,
+    /// At least `get_identity_quorum()` registered oracles agreed the payer is
+    /// verified (with fresh data). Funding may proceed.
+    Verified,
+    /// The list is non-empty but fewer than the configured quorum agreed (the
+    /// feeders disagreed, or too few responded fresh + verified). Funding fails
+    /// closed.
+    Disagreement,
+}
+
+/// Query every registered Identity oracle for `feed_type` and require at least
+/// `get_identity_quorum()` of them to agree `payer` is verified before funding
+/// proceeds.
+///
+/// Issue #1047 — the safety property is *disagreement fails closed*: an oracle
+/// that reverts, returns unverified, or returns stale data simply does not
+/// contribute an agreement, so it can never force verification through. Only a
+/// response that is both `is_verified` and fresh (per the shared
+/// [`is_oracle_data_stale`] rule, so this gate and the recorded health snapshot
+/// use the same notion of freshness) counts toward the quorum. If fewer than
+/// the configured threshold agree, `Disagreement` is returned and an
+/// `OracleFeederDisagreement` event is emitted; the caller maps this to
+/// `PayerUnverified`.
+///
+/// Returns [`IdentityQuorumOutcome::NotConfigured`] when no oracle is
+/// registered, so the caller runs the unchanged single-oracle path.
+///
+/// Note: this path deliberately does not write the single-oracle
+/// `OracleHealth` snapshot (that key models one oracle per feed + token and is
+/// owned by the single-oracle path); disagreement is surfaced through the
+/// dedicated event instead.
+pub fn check_identity_quorum(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+    payer: &Address,
+    max_age_ledgers: u64,
+) -> IdentityQuorumOutcome {
+    let oracles = get_identity_oracles(env.clone(), feed_type);
+    if oracles.is_empty() {
+        return IdentityQuorumOutcome::NotConfigured;
+    }
+
+    let required = get_identity_quorum(env.clone());
+    let current_ledger = env.ledger().sequence();
+    let mut verified_count: u32 = 0;
+
+    for oracle in oracles.iter() {
+        // Issue #1055: the per-feeder predicate lives in one shared helper so
+        // the gate below and the `check_identity_quorum_health` diagnostic can
+        // never disagree about *why* a feeder did or didn't count.
+        if classify_identity_feeder(env, &oracle, payer, current_ledger, max_age_ledgers)
+            == FeederHealth::Verified
+        {
+            verified_count += 1;
+        }
+    }
+
+    if verified_count >= required {
+        IdentityQuorumOutcome::Verified
+    } else {
+        env.events().publish(
+            (
+                soroban_sdk::Symbol::new(env, "oracle_feeder_disagreement"),
+                feed_type,
+            ),
+            OracleFeederDisagreement {
+                feed_type,
+                token: token.clone(),
+                verified_count,
+                required_quorum: required,
+                total_oracles: oracles.len(),
+            },
+        );
+        IdentityQuorumOutcome::Disagreement
+    }
+}
+
+/// Issue #1049: precise outcome of the Identity payer-verification gate.
+///
+/// This is the single source of truth for "would oracle-gated funding accept
+/// this payer?" — computed by [`evaluate_identity_verification`] and consumed
+/// two ways:
+///
+///   * `fund_invoice` maps it onto the exact `ContractError` it already
+///     returned (so funding behavior is unchanged), and
+///   * the permissionless, never-erroring `check_oracle_verification`
+///     entrypoint returns it directly to off-chain monitors, so the *reason* a
+///     gate would reject is observable even though `fund_invoice`'s own
+///     `Err` return rolls its events back.
+///
+/// A `#[contracttype]` enum so the diagnostic entrypoint can return it
+/// on-chain (mirrors `OracleResolution` / `IdentityQuorumOutcome`, which are
+/// internal-only and therefore plain Rust enums).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum IdentityVerificationOutcome {
+    /// The gate passes: the payer is verified with fresh data (single oracle or
+    /// quorum), or nothing is configured — the legacy fail-open path.
+    Verified,
+    /// Data was stale → `oracle_stale_data_rejected` emitted (Issue #1049).
+    /// `fund_invoice` maps this to `ContractError::OracleDataStale`.
+    Stale,
+    /// Registered Identity feeders disagreed (fewer than the quorum agreed) →
+    /// `oracle_feeder_disagreement` emitted (Issue #1047). `fund_invoice` maps
+    /// this to `ContractError::PayerUnverified`.
+    QuorumDisagreement,
+    /// The oracle's data timestamp regressed (Issue #1052).
+    TimestampRegression,
+    /// The oracle re-served an identical timestamp past the duplicate cap
+    /// (Issue #1053).
+    DuplicateUpdate,
+    /// Every candidate oracle is circuit-tripped.
+    CircuitOpen,
+    /// The resolved oracle responded `is_verified = false`.
+    Unverified,
+}
+
+/// Issue #1049: evaluate the Identity payer-verification gate for `token` +
+/// `payer` and report the precise outcome, performing the same side effects the
+/// funding path does (monotonicity/duplicate checks, `record_oracle_health`) and
+/// emitting the **failure events** `oracle_stale_data_rejected` and
+/// `oracle_feeder_disagreement`.
+///
+/// This is the shared implementation behind both `fund_invoice`'s
+/// `require_oracle_verification` block and the permissionless
+/// `check_oracle_verification` diagnostic. Splitting it out is what makes the
+/// failure events *observable*: `fund_invoice` returns `Err` on rejection, and
+/// Soroban discards every event of a call that returns `Err`, so the failures it
+/// detects would otherwise never reach a ledger. The diagnostic calls this same
+/// helper but returns `Ok`, so its events — and its `OracleHealth` write — commit.
+///
+/// Order of checks is preserved exactly from the funding path: quorum first
+/// (a registered list short-circuits the single-oracle chain), then circuit
+/// status, then monotonicity, then duplicate, then record health, then
+/// freshness, then the verification boolean. This keeps the error precedence
+/// (`OracleCircuitOpen` before `OracleTimestampRegression` before
+/// `OracleDuplicateUpdate` before `OracleDataStale` before `PayerUnverified`)
+/// identical for `fund_invoice`.
+///
+/// Never returns `Err`: a feeder/oracle that reverts in the quorum path
+/// degrades to "no agreement" via `try_invoke_contract` (as in
+/// [`check_identity_quorum`]); the single-oracle path's `invoke_contract` is
+/// left to propagate exactly as `fund_invoice` already allowed.
+pub fn evaluate_identity_verification(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+    payer: &Address,
+    max_age_ledgers: u64,
+) -> IdentityVerificationOutcome {
+    // Multi-oracle quorum path (Issue #1047): a non-empty registered list is
+    // authoritative and short-circuits the single-oracle chain below.
+    match check_identity_quorum(env, feed_type, token, payer, max_age_ledgers) {
+        IdentityQuorumOutcome::Disagreement => return IdentityVerificationOutcome::QuorumDisagreement,
+        IdentityQuorumOutcome::Verified => return IdentityVerificationOutcome::Verified,
+        IdentityQuorumOutcome::NotConfigured => {}
+    }
+
+    let resolution = resolve_oracle_for_verification(env, feed_type, token);
+    if resolution == OracleResolution::CircuitOpen {
+        return IdentityVerificationOutcome::CircuitOpen;
+    }
+    let oracle_addr = match resolution {
+        OracleResolution::Available(addr) => addr,
+        // Unconfigured: legacy fail-open — no oracle to consult.
+        _ => return IdentityVerificationOutcome::Verified,
+    };
+
+    let response: OracleVerificationResponse = env.invoke_contract(
+        &oracle_addr,
+        &Symbol::new(env, "get_payer_data"),
+        vec![env, payer.clone().into_val(env)],
+    );
+
+    // Issue #1052: monotonicity — a data timestamp must never go *backwards*
+    // for the same oracle. Read the previous snapshot *before*
+    // `record_oracle_health` overwrites it below.
+    if is_oracle_data_timestamp_regression(env, feed_type, token, &oracle_addr, response.timestamp) {
+        return IdentityVerificationOutcome::TimestampRegression;
+    }
+
+    // Issue #1053: bound duplicate update frequency (a frozen oracle that keeps
+    // re-serving the same value). Same ordering rationale as above.
+    if is_oracle_data_duplicate_update(env, feed_type, token, &oracle_addr, response.timestamp) {
+        return IdentityVerificationOutcome::DuplicateUpdate;
+    }
+
+    // Issue #532: record health (staleness) regardless of outcome.
+    record_oracle_health(
+        env,
+        feed_type,
+        token,
+        &oracle_addr,
+        response.timestamp,
+        max_age_ledgers,
+    );
+
+    let current_ledger = env.ledger().sequence();
+
+    // Issue #93 / #1050: reject stale data via the shared freshness rule.
+    if is_oracle_data_stale(current_ledger, response.timestamp, max_age_ledgers) {
+        let age_ledgers = (current_ledger as u64).saturating_sub(response.timestamp as u64);
+        env.events().publish(
+            (
+                soroban_sdk::Symbol::new(env, "oracle_stale_data_rejected"),
+                feed_type,
+            ),
+            OracleDataStaleRejected {
+                feed_type,
+                token: token.clone(),
+                oracle: oracle_addr,
+                data_timestamp: response.timestamp,
+                age_ledgers,
+                max_age_ledgers,
+            },
+        );
+        return IdentityVerificationOutcome::Stale;
+    }
+
+    // Issue #92: reject unverified payers.
+    if !response.is_verified {
+        return IdentityVerificationOutcome::Unverified;
+    }
+
+    IdentityVerificationOutcome::Verified
+}
+
+/// Issue #1049: the permissionless, **never-erroring** diagnostic counterpart
+/// to `fund_invoice`'s Identity gate. Evaluates the gate for `token` + `payer`
+/// at the current max-oracle-age and returns the [`IdentityVerificationOutcome`]
+/// — but, crucially, its writes and its failure events commit (it returns `Ok`),
+/// so off-chain monitors/keepers can observe *why* oracle-gated funding would be
+/// rejected (stale data, feeder disagreement, a regressed/duplicate timestamp,
+/// an open circuit, or an unverified payer) even though a rejected
+/// `fund_invoice` leaves no on-chain trace.
+///
+/// Mirrors [`check_oracle_health`]: a read-only observer entrypoint with no
+/// authorization and no successful-path side effect beyond the health snapshot.
+pub fn check_oracle_verification(
+    env: Env,
+    feed_type: OracleFeedType,
+    token: Address,
+    payer: Address,
+) -> IdentityVerificationOutcome {
+    let max_age = crate::storage::get_config(&env)
+        .map(|c| c.max_oracle_age_ledgers)
+        .unwrap_or(crate::DEFAULT_MAX_ORACLE_AGE_LEDGERS);
+    evaluate_identity_verification(&env, feed_type, &token, &payer, max_age)
+}
+
+// ── Issue #1055: exposing oracle health & quorum ────────────────────────────
+//
+// Before: the answer to "is oracle gating for this feed + token healthy?" was
+// spread across five separate read entrypoints — `get_oracle_health`,
+// `is_oracle_circuit_tripped`, `get_circuit_recovery_state`,
+// `get_identity_oracles`, `get_identity_quorum` — so an off-chain `/health`
+// probe (the game-day exercise's action item) had to fan out several calls and
+// know which five to ask for. Worse, the *live* health of a multi-oracle
+// Identity quorum had no reader at all: `check_identity_quorum` deliberately
+// never writes `OracleHealth` (that key models a single oracle per feed +
+// token), so in quorum mode `get_oracle_health` reports `None` forever and a
+// silently degraded quorum was indistinguishable from an unqueried one.
+//
+// After: two additive, permissionless, never-erroring views —
+//   * `get_oracle_status` — one cheap call (no cross-contract calls, no
+//     writes) returning the whole recorded health + configuration state, and
+//   * `check_identity_quorum_health` — the missing live per-feeder health +
+//     quorum outcome, sharing `classify_identity_feeder` with the funding gate
+//     so the two can never disagree.
+//
+// Neither changes any existing entrypoint, storage key, or event, so funding
+// behaviour and every existing integration are untouched.
+
+/// Issue #1055: per-feeder health classification observed by
+/// [`check_identity_quorum_health`].
+///
+/// Mirrors exactly the predicate the funding gate applies — `check_identity_quorum`
+/// counts a feeder only when it classifies as [`FeederHealth::Verified`] — so
+/// the diagnostic can never disagree with the gate about which feeders agreed.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeederHealth {
+    /// Fresh data **and** `is_verified = true` — counts toward the quorum.
+    Verified,
+    /// Fresh data, `is_verified = false` — responded, but disagrees.
+    Unverified,
+    /// Responded, but the data is stale (or future-dated) — cannot agree.
+    Stale,
+    /// Reverted, trapped, or returned an undecodable payload — "no opinion".
+    Unreachable,
+}
+
+/// Issue #1055: live health of the registered Identity quorum for a feed +
+/// token — one entry per registered feeder, plus the resulting quorum verdict.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdentityQuorumHealth {
+    pub feed_type: OracleFeedType,
+    pub token: Address,
+    /// Registered feeders, in registration order. Empty means the multi-oracle
+    /// quorum is **not in use** and the single-oracle resolution chain governs
+    /// (mirroring [`IdentityQuorumOutcome::NotConfigured`]).
+    pub feeders: soroban_sdk::Vec<Address>,
+    /// Per-feeder observation, index-aligned with `feeders`.
+    pub observations: soroban_sdk::Vec<FeederHealth>,
+    /// Feeders that agreed (classified [`FeederHealth::Verified`]).
+    pub verified_count: u32,
+    /// Configured threshold — the `N` of `N`-of-`M`.
+    pub required_quorum: u32,
+    /// `verified_count >= required_quorum`. Always `false` when `feeders` is
+    /// empty (no quorum is in use), so a caller can treat this as "the quorum
+    /// is active *and* currently satisfied".
+    pub quorum_met: bool,
+}
+
+/// Issue #1055: one-call, permissionless snapshot of a feed + token's oracle
+/// configuration **and** its recorded health state.
+///
+/// Health and configuration were previously spread across five separate read
+/// entrypoints (`get_oracle_health`, `is_oracle_circuit_tripped`,
+/// `get_circuit_recovery_state`, `get_identity_oracles`, `get_identity_quorum`),
+/// so an off-chain `/health` probe had to know and fan out all five to answer
+/// "is this feed's oracle gating healthy?".
+///
+/// This performs **no cross-contract calls and no writes** — every field is a
+/// local read of already-recorded state — so it is cheap enough for a
+/// high-frequency health probe and safe to call at any time, including while
+/// the contract is paused. Use [`check_identity_quorum_health`] when you need
+/// the *live* per-feeder health, which necessarily queries the feeders.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleStatusView {
+    pub feed_type: OracleFeedType,
+    pub token: Address,
+    /// The oracle the circuit-agnostic priority chain currently resolves to:
+    /// per-token override → feed-type default → legacy `price_oracle`
+    /// (`Identity` only). `None` = nothing registered.
+    pub resolved_oracle: Option<Address>,
+    /// Last recorded single-oracle health snapshot, or `None` if this feed +
+    /// token has never been queried.
+    ///
+    /// Caveat: the multi-oracle Identity quorum path deliberately does not
+    /// write this key (it models one oracle per feed + token), so while a
+    /// quorum list is registered this stays `None` no matter how often
+    /// verification runs. That blind spot is exactly what
+    /// [`check_identity_quorum_health`] fills.
+    ///
+    /// Encoded as a zero-or-one element `Vec` (empty = `None`): soroban-sdk
+    /// cannot convert an `Option` of a user-defined type inside a
+    /// `#[contracttype]` struct to XDR.
+    pub health: soroban_sdk::Vec<OracleHealthStatus>,
+    /// Whether the circuit breaker is currently open for this feed + token.
+    pub circuit_tripped: bool,
+    /// In-progress half-open recovery of an open breaker (Issue #1048);
+    /// empty when nothing is recovering (zero-or-one element, see `health`).
+    pub recovery: soroban_sdk::Vec<CircuitRecoveryState>,
+    /// Registered Identity quorum feeders, in registration order. Empty for
+    /// non-`Identity` feeds and when the multi-oracle quorum is not in use (in
+    /// which case the single-oracle chain above governs).
+    pub identity_oracles: soroban_sdk::Vec<Address>,
+    /// Configured Identity quorum threshold — the `N` of `N`-of-`M`. A single
+    /// protocol-wide setting, reported for every feed, so only meaningful
+    /// alongside `identity_oracles` when that list is non-empty. Note
+    /// `remove_identity_oracle` does not re-validate the threshold, so removing
+    /// feeders can leave a quorum too few feeders remain to reach — comparing
+    /// this against `identity_oracles.len()` is how that state is caught.
+    pub identity_quorum: u32,
+    /// Registered price sources for this feed (cross-source deviation
+    /// checking). Empty for non-`Price` feeds.
+    pub price_sources: soroban_sdk::Vec<Address>,
+}
+
+/// Issue #1055: read the whole recorded oracle configuration + health state for
+/// `feed_type` + `token` in a single call. Permissionless; performs no
+/// cross-contract calls and writes nothing.
+pub fn get_oracle_status(env: Env, feed_type: OracleFeedType, token: Address) -> OracleStatusView {
+    OracleStatusView {
+        feed_type,
+        token: token.clone(),
+        resolved_oracle: resolve_oracle(&env, feed_type, &token),
+        health: optional_to_vec(
+            &env,
+            env.storage()
+                .persistent()
+                .get(&DataKey::OracleHealth(feed_type, token.clone())),
+        ),
+        circuit_tripped: is_oracle_circuit_tripped(&env, feed_type, &token),
+        recovery: optional_to_vec(
+            &env,
+            env.storage()
+                .persistent()
+                .get(&DataKey::OracleCircuitRecovery(feed_type, token.clone())),
+        ),
+        identity_oracles: get_identity_oracles(env.clone(), feed_type),
+        identity_quorum: get_identity_quorum(env.clone()),
+        price_sources: get_price_sources(env, feed_type),
+    }
+}
+
+fn optional_to_vec<T>(env: &Env, value: Option<T>) -> soroban_sdk::Vec<T>
+where
+    T: soroban_sdk::IntoVal<Env, soroban_sdk::Val> + soroban_sdk::TryFromVal<Env, soroban_sdk::Val>,
+{
+    let mut out = soroban_sdk::Vec::new(env);
+    if let Some(v) = value {
+        out.push_back(v);
+    }
+    out
+}
+
+/// Issue #1055: the single per-feeder predicate shared by the funding gate
+/// ([`check_identity_quorum`]) and the [`check_identity_quorum_health`]
+/// diagnostic, so the two can never disagree.
+///
+/// A feeder that reverts/traps/returns an undecodable payload degrades to
+/// "no opinion" via the non-panicking `try_invoke_contract` (mirroring
+/// [`query_price`](crate::oracle_registry)) rather than aborting the whole
+/// call — but it still cannot contribute an agreement.
+fn classify_identity_feeder(
+    env: &Env,
+    oracle: &Address,
+    payer: &Address,
+    current_ledger: u32,
+    max_age_ledgers: u64,
+) -> FeederHealth {
+    let result = env.try_invoke_contract::<OracleVerificationResponse, soroban_sdk::Error>(
+        oracle,
+        &Symbol::new(env, "get_payer_data"),
+        vec![env, payer.clone().into_val(env)],
+    );
+    match result {
+        // Issue #1050: the same shared freshness rule the gate and the
+        // recorded health snapshot use, so "fresh" means one thing everywhere.
+        Ok(Ok(response)) => {
+            if is_oracle_data_stale(current_ledger, response.timestamp, max_age_ledgers) {
+                FeederHealth::Stale
+            } else if response.is_verified {
+                FeederHealth::Verified
+            } else {
+                FeederHealth::Unverified
+            }
+        }
+        _ => FeederHealth::Unreachable,
+    }
+}
+
+/// Issue #1055: live per-feeder health for the Identity quorum on `feed_type` +
+/// `token`, plus the resulting quorum verdict.
+///
+/// This is the missing reader for quorum-mode health: the funding gate
+/// ([`check_identity_quorum`]) never writes the single-oracle `OracleHealth`
+/// key, so before this the *only* way to learn that one of several feeders had
+/// gone stale, unverified, or unreachable was to observe funding failing closed
+/// (which rolls its events back). The classification is produced by the same
+/// [`classify_identity_feeder`] helper the gate uses, so `verified_count` /
+/// `quorum_met` here always match what the gate decided, and `quorum_met` in
+/// turn tracks `IdentityVerificationOutcome::Verified` from
+/// [`check_oracle_verification`] (when the list is non-empty).
+///
+/// Permissionless and never-erroring: a feeder that reverts is reported as
+/// [`FeederHealth::Unreachable`] rather than propagating an error. Like
+/// [`check_oracle_health`] it writes nothing and emits nothing — the fan-out is
+/// bounded by [`MAX_IDENTITY_ORACLES_PER_FEED`], so its cost is bounded even
+/// with a full feeder list.
+pub fn check_identity_quorum_health(
+    env: Env,
+    feed_type: OracleFeedType,
+    token: Address,
+    payer: Address,
+) -> IdentityQuorumHealth {
+    let feeders = get_identity_oracles(env.clone(), feed_type);
+    let active = !feeders.is_empty();
+    let required_quorum = get_identity_quorum(env.clone());
+    let current_ledger = env.ledger().sequence();
+    let max_age = crate::storage::get_config(&env)
+        .map(|c| c.max_oracle_age_ledgers)
+        .unwrap_or(crate::DEFAULT_MAX_ORACLE_AGE_LEDGERS);
+
+    let mut observations = soroban_sdk::Vec::new(&env);
+    let mut verified_count: u32 = 0;
+    for feeder in feeders.iter() {
+        let health = classify_identity_feeder(&env, &feeder, &payer, current_ledger, max_age);
+        if health == FeederHealth::Verified {
+            verified_count += 1;
+        }
+        observations.push_back(health);
+    }
+
+    IdentityQuorumHealth {
+        feed_type,
+        token,
+        feeders,
+        observations,
+        verified_count,
+        required_quorum,
+        quorum_met: active && verified_count >= required_quorum,
+    }
+}
+
+/// Issue #860: circuit/health gate every price read must pass before it
+/// trusts oracle data.
+///
+/// - Circuit tripped for `feed_type` + `token` → `Err(OracleCircuitOpen)`.
+/// - Last recorded health snapshot says the data was stale →
+///   `Err(OracleDataStale)`.
+///
+/// No recorded health (never queried) passes — same fail-open posture the
+/// rest of the registry takes for un-configured state. Callers that return
+/// `Option` (e.g. `get_twap_price`) map the error to `None`.
+pub(crate) fn require_healthy_price_feed(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+) -> Result<(), ContractError> {
+    if is_oracle_circuit_tripped(env, feed_type, token) {
+        return Err(ContractError::OracleCircuitOpen);
+    }
+    if let Some(health) = get_oracle_health(env.clone(), feed_type, token.clone()) {
+        if health.is_stale {
+            return Err(ContractError::OracleDataStale);
+        }
+    }
+    Ok(())
+}
+
 /// Query `oracle.get_price(token)`, returning `None` (rather than
 /// propagating a panic) if the call fails, traps, or returns a value that
 /// doesn't decode as `i128` — a single bad price source degrades to "no
 /// opinion" instead of taking down the whole aggregation.
-fn query_price(env: &Env, oracle: &Address, token: &Address) -> Option<i128> {
+///
+/// `pub(crate)` so `invoice::get_price_from_oracle` routes its stats
+/// normalization read through this non-panicking path (Issue #860) instead
+/// of a bare `invoke_contract`.
+pub(crate) fn query_price(env: &Env, oracle: &Address, token: &Address) -> Option<i128> {
     // Turbofish on T/E only (matching iln_governance::invoke_and_check's
     // established pattern) — T's own TryFromVal::Error (ConversionError for
     // i128) is inferred, not spelled out, and E is never actually
@@ -718,11 +1907,18 @@ fn deviation_bps(price: i128, reference: i128) -> u32 {
 ///   *surviving* sources is returned. If every source is mutually
 ///   rejected (pathological — no cluster of agreement at all), returns
 ///   `Err(ContractError::AllPriceSourcesRejected)`.
+///
+/// Issue #860: before any of the above, the read consults the health-check /
+/// circuit-breaker state for `feed_type` + `token` — an open circuit
+/// (`Err(ContractError::OracleCircuitOpen)`) or a stale health snapshot
+/// (`Err(ContractError::OracleDataStale)`) rejects the price outright
+/// instead of trusting data the registry has already observed to be bad.
 pub fn get_verified_price(
     env: Env,
     feed_type: OracleFeedType,
     token: Address,
 ) -> Result<i128, ContractError> {
+    require_healthy_price_feed(&env, feed_type, &token)?;
     // Issue #816: per-feed opt-in — when TWAP is enabled and enough
     // in-window samples exist, read the windowed average instead of spot.
     // Falls through to the spot path below while samples backfill.
@@ -830,6 +2026,25 @@ pub fn is_twap_enabled(env: &Env, feed_type: OracleFeedType) -> bool {
         .unwrap_or(false)
 }
 
+/// The currently configured minimum TWAP observations.
+pub fn get_min_twap_observations(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MinTwapObservations)
+        .unwrap_or(2)
+}
+
+/// Update the minimum TWAP observations.
+///
+/// Access: Admin only.
+pub fn set_min_twap_observations(env: &Env, min_obs: u32) -> Result<(), ContractError> {
+    require_admin(env)?;
+    env.storage()
+        .instance()
+        .set(&DataKey::MinTwapObservations, &min_obs);
+    Ok(())
+}
+
 /// Enable or disable the TWAP path for `feed_type`.
 ///
 /// Access: Admin only (governance-controlled via the same
@@ -840,9 +2055,14 @@ pub fn set_twap_enabled(
     enabled: bool,
 ) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "set_twap_enabled", DEFAULT_RATE_LIMIT_LEDGERS)?;
     env.storage()
         .instance()
         .set(&DataKey::TwapEnabled(feed_type), &enabled);
+    env.events().publish(
+        (soroban_sdk::Symbol::new(env, "twap_enabled"), feed_type),
+        TwapEnabledForFeed { feed_type, enabled },
+    );
     Ok(())
 }
 
@@ -861,12 +2081,18 @@ pub fn get_twap_window_ledgers(env: &Env) -> u64 {
 /// Access: Admin only.
 pub fn set_twap_window_ledgers(env: &Env, window_ledgers: u64) -> Result<(), ContractError> {
     require_admin(env)?;
+    check_rate_limit(env, "set_twap_window", DEFAULT_RATE_LIMIT_LEDGERS)?;
     if window_ledgers < MIN_TWAP_WINDOW_LEDGERS || window_ledgers > MAX_TWAP_WINDOW_LEDGERS {
         return Err(ContractError::InvalidTwapWindow);
     }
+    let old_window = get_twap_window_ledgers(env);
     env.storage()
         .instance()
         .set(&DataKey::TwapWindowLedgers, &window_ledgers);
+    env.events().publish(
+        (soroban_sdk::Symbol::new(env, "twap_window_updated"),),
+        TwapWindowUpdated { old_window, new_window: window_ledgers },
+    );
     Ok(())
 }
 
@@ -875,6 +2101,14 @@ pub fn set_twap_window_ledgers(env: &Env, window_ledgers: u64) -> Result<(), Con
 ///
 /// Access: Admin only (keeper/governance pushes samples; the example
 /// crate's `update_price` was likewise admin-gated).
+///
+/// Deliberately **not rate-limited** (Issue #859 documented exemption):
+/// this is a high-frequency keeper operation — the TWAP accumulator only
+/// produces a meaningful windowed average if samples land regularly across
+/// the window, and clamping it to one call per `DEFAULT_RATE_LIMIT_LEDGERS`
+/// (120 ledgers ≈ 10min) would leave the window sparsely sampled and easily
+/// skewed by a single manipulated sample. The sampling cadence is the
+/// protection here; gating it would weaken, not strengthen, the TWAP path.
 pub fn record_twap_sample(
     env: &Env,
     feed_type: OracleFeedType,
@@ -905,12 +2139,32 @@ pub fn record_twap_sample(
 
 /// Windowed TWAP average for `feed_type` + `token` over the configured
 /// window, or `None` when fewer than two in-window samples exist.
+///
+/// Issue #860: `None` is also returned when the feed's circuit breaker is
+/// open or its last recorded health snapshot is stale — a windowed average
+/// over data the registry has already observed to be bad is not a price
+/// this function should hand back (its `Option` signature predates the
+/// health gate, so the error collapses to "no opinion" here; callers that
+/// need to distinguish the reasons use `get_verified_price`, which maps
+/// them to `OracleCircuitOpen` / `OracleDataStale`).
 pub fn get_twap_price(env: &Env, feed_type: OracleFeedType, token: &Address) -> Option<i128> {
+    require_healthy_price_feed(env, feed_type, token).ok()?;
     let samples: soroban_sdk::Vec<crate::twap::TwapSample> = env
         .storage()
         .persistent()
-        .get(&DataKey::TwapSamples(feed_type, token.clone()))?;
-    if samples.len() < 2 {
+        .get(&DataKey::TwapSamples(feed_type, token.clone()))
+        .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+    let min_obs = get_min_twap_observations(env);
+    if samples.len() < min_obs {
+        env.events().publish(
+            (soroban_sdk::Symbol::new(env, "twap_insufficient_data"), feed_type),
+            TwapInsufficientData {
+                feed_type,
+                token: token.clone(),
+                observations: samples.len(),
+                min_required: min_obs,
+            },
+        );
         return None;
     }
     let window_ledgers = get_twap_window_ledgers(env);
@@ -935,9 +2189,11 @@ pub fn get_twap_aware_price(
     token: Address,
 ) -> Result<i128, ContractError> {
     if is_twap_enabled(&env, feed_type) {
-        if let Some(avg) = get_twap_price(&env, feed_type, &token) {
-            return Ok(avg);
-        }
+        // Surface the specific health-gate error first, then treat any
+        // remaining `None` as too few observations (no silent spot fallback).
+        require_healthy_price_feed(&env, feed_type, &token)?;
+        return get_twap_price(&env, feed_type, &token)
+            .ok_or(ContractError::InsufficientTwapObservations);
     }
     get_verified_price(env, feed_type, token)
 }

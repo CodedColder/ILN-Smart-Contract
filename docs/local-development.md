@@ -85,11 +85,16 @@ source .contracts-local.env
 | `SOROBAN_RPC_URL` | `scripts/smoke-test.ts`, migration scripts | `https://soroban-testnet.stellar.org` | RPC endpoint for smoke tests or migration helpers. Use `http://localhost:8000` for local quickstart. |
 | `NETWORK_PASSPHRASE` | `scripts/smoke-test.ts`, migration scripts | Stellar testnet passphrase | Network passphrase for the target chain. Local standalone passphrase is `Standalone Network ; February 2021`. |
 | `CONTRACT_ID` | `scripts/smoke-test.ts` | none | Contract ID to smoke test. Usually set to `$INVOICE_LIQUIDITY_ID`. |
+| `DISTRIBUTION_CONTRACT_ID` | `scripts/smoke-test.ts` | none | Optional. Set to `$ILN_DISTRIBUTION_ID` to also run the governance-token SAC-admin check (`verify_mint_authority()`, Issue #861); the check is skipped when unset. |
 | `ADMIN_SECRET` | `scripts/migrate-v1-v2.ts` | none | Secret key for the admin account authorized to migrate contracts. Do not commit this value. |
 | `V1_WASM` | `scripts/migrate-v1-v2.ts` | none | Path to the previous WASM when testing migrations. |
 | `V2_WASM` | `scripts/migrate-v1-v2.ts` | none | Path to the new WASM when testing migrations. |
 | `V2_WASM_HASH` | `scripts/migrate-v1-v2.ts` | none | Uploaded hash for the new WASM. |
-| `STELLAR_TESTNET_DEPLOYER_SECRET` | `scripts/deploy-testnet.sh`, deploy workflow | none | Testnet deployer secret key. Store only in shell secrets or GitHub Actions secrets. |
+| `STELLAR_TESTNET_DEPLOYER_SECRET` | `scripts/deploy-testnet.sh`, deploy workflow | none | Testnet deployer secret key. Store only in shell secrets or GitHub Actions secrets. The script keeps it out of child-process environments and uses the network-scoped `iln-testnet-deployer` identity. |
+| `ILN_ADMIN_ADDRESS` | `scripts/deploy-testnet.sh` | none | Explicit admin account passed to every contract's initialization. Required. |
+| `ILN_GOV_TOKEN_ADDRESS` | `scripts/deploy-testnet.sh` | none | Governance token SAC address. Required. |
+| `ILN_GOV_TOKEN_TOTAL_SUPPLY` | `scripts/deploy-testnet.sh` | none | Positive governance token supply used for quorum. Required. |
+| `TESTNET_USDC_SAC` / `TESTNET_EURC_SAC` / `TESTNET_XLM_SAC` | `scripts/deploy-testnet.sh` | none | Token SAC addresses passed to `invoice_liquidity.initialize`. Required. |
 | `TEST_SUBMITTER_SECRET` | SDK integration tests | none | Friendbot-funded testnet submitter secret. Integration tests skip when absent. |
 | `TEST_LP_SECRET` | SDK integration tests | none | Friendbot-funded testnet liquidity-provider secret. Integration tests skip when absent. |
 | `TEST_RPC_URL` | SDK integration tests | Stellar testnet RPC | Optional SDK integration RPC override. |
