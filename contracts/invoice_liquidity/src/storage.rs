@@ -194,6 +194,12 @@ pub enum DataKey {
     /// Issue #1071/#1072: sum of all `PendingPayout` entries for a token —
     /// reserved balance that new payouts may not spend.
     PendingPayoutTotal(Address),
+    /// Issue #1364: reason-tagged breakdown of a `PendingPayout` entry.
+    /// Every `PendingPayoutByReason` entry for a given `(recipient, token)`
+    /// sums to that pair's `PendingPayout` value; cleared alongside it on a
+    /// full claim. Purely additive — `PendingPayout`/`PendingPayoutTotal`
+    /// and `claim_pending_payout`'s behavior are unchanged.
+    PendingPayoutByReason(Address, Address, crate::token_safety::PayoutReason),
     /// Issue #1031: governance-configurable minimum score margin above the
     /// current queue leader that a new joiner must have.  `0` (default) means
     /// the pre-existing behaviour is preserved: any score ≥ best_score is

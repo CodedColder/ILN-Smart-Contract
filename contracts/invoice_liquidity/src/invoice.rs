@@ -225,6 +225,41 @@ pub struct ContractStats {
     pub total_volume_usd_normalized: i128,
 }
 
+/// Issue #1362: the bound applied to `FundingAllocationSummary.contributions`.
+/// `total_funded`/`remaining_to_fund` always come from the invoice's own
+/// authoritative `amount_funded`/`amount` fields, never from summing this
+/// (possibly truncated) list, so a truncated response never understates
+/// the real funded total.
+pub const MAX_FUNDING_ALLOCATION_ENTRIES: u32 = 50;
+
+/// Issue #1362: a read-only view combining what `fund_invoice` records
+/// (`InvoiceFunders`) with the invoice's own funding totals, so a caller no
+/// longer has to issue a separate funder query and reconcile it by hand.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundingAllocationSummary {
+    pub invoice_id: u64,
+    /// `invoice.amount_funded` — the authoritative cumulative funded total.
+    pub total_funded: i128,
+    /// `invoice.amount - invoice.amount_funded`. `0` once fully funded.
+    pub remaining_to_fund: i128,
+    /// Ordered exactly as `fund_invoice` recorded them (join order), i.e.
+    /// `(funder, contribution)` pairs. Bounded to the first
+    /// `MAX_FUNDING_ALLOCATION_ENTRIES`; see `truncated`.
+    pub contributions: soroban_sdk::Vec<(Address, i128)>,
+    /// The current lead LP, using the contract's canonical tie rule (the
+    /// strictly-greatest contribution; a later equal amount never displaces
+    /// an earlier one) — the same rule `nft.rs`'s `sync_nft_state` uses to
+    /// pick the NFT holder for a multi-funder position. `None` for an
+    /// unfunded invoice with no recorded contributions.
+    pub lead_lp: Option<Address>,
+    /// `true` when the invoice has more than `MAX_FUNDING_ALLOCATION_ENTRIES`
+    /// distinct funders and `contributions` was truncated to that bound.
+    /// `total_funded`/`remaining_to_fund`/`lead_lp` are always computed from
+    /// the full, untruncated record regardless of this flag.
+    pub truncated: bool,
+}
+
 /// Issue #775: operationally-relevant protocol state in a single read, for a
 /// public "is the protocol paused, and why" status view (contract-side) and
 /// the indexer's public `/protocol-status` endpoint (off-chain).

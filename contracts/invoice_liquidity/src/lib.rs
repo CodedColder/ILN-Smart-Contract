@@ -962,6 +962,36 @@ pub fn set_max_oracle_age(env: Env, max_age_ledgers: u64) -> Result<(), Contract
         oracle_registry::get_verified_price(env, feed_type, token)
     }
 
+    /// Issue #1365: `get_verified_price`, plus provenance for the returned
+    /// price — selected source IDs, direct-vs-TWAP mode, observation
+    /// ledger/time, and the deviation rule applied (if any). See
+    /// `oracle_registry::VerifiedPriceProvenance`. Returns the exact same
+    /// price/errors as `get_verified_price` for the same inputs.
+    ///
+    /// Access: Anyone
+    pub fn get_verified_price_with_provenance(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+    ) -> Result<oracle_registry::VerifiedPriceProvenance, ContractError> {
+        oracle_registry::get_verified_price_with_provenance(env, feed_type, token)
+    }
+
+    /// Issue #1366: per-source diagnostic (reachable, stale, invalid, or
+    /// excluded) for every registered `Price` source for `feed_type` +
+    /// `token`, plus the median it would currently produce. Companion to
+    /// the aggregate quorum health from #1055 (`get_oracle_status`); see
+    /// `oracle_registry::OraclePriceSourceHealth`. Never errors.
+    ///
+    /// Access: Anyone
+    pub fn get_oracle_price_source_health(
+        env: Env,
+        feed_type: OracleFeedType,
+        token: Address,
+    ) -> oracle_registry::OraclePriceSourceHealth {
+        oracle_registry::get_oracle_price_source_health(env, feed_type, token)
+    }
+
     // ── Issues #815/#816/#817: TWAP accumulator + per-feed opt-in ──
 
     /// Whether `feed_type` routes `Price` reads through the TWAP windowed
@@ -1261,6 +1291,21 @@ pub fn remove_token(env: Env, token: Address) -> Result<(), ContractError> {
     /// Access: Anyone
     pub fn get_pending_payout(env: Env, recipient: Address, token: Address) -> i128 {
         token_safety::pending_payout(&env, &recipient, &token)
+    }
+
+    /// Issue #1364: why `(recipient, token)`'s pending payout (if any) is
+    /// owed, broken down by reason. Sums to `get_pending_payout(recipient,
+    /// token)` exactly; `get_pending_payout`/`claim_pending_payout` are
+    /// unchanged by this view. An empty `Vec` means nothing is pending for
+    /// this pair. Bounded (at most 5 reasons exist); never mutates storage.
+    ///
+    /// Access: Anyone
+    pub fn get_pending_refund_breakdown(
+        env: Env,
+        recipient: Address,
+        token: Address,
+    ) -> Vec<(token_safety::PayoutReason, i128)> {
+        token_safety::pending_payout_breakdown(&env, &recipient, &token)
     }
 
     /// Issue #1072: withdraw an escrowed payout once `recipient`'s trustline
@@ -3185,6 +3230,62 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // get_funding_allocation (read-only view)
+    // ------------------------------------------------------------
+    /// Issue #1362: combines the invoice's own funding totals with its
+    /// recorded funder contributions (`InvoiceFunders`) so a caller doesn't
+    /// have to separately query funders and reconcile them against
+    /// `amount_funded`/`amount` by hand. Never mutates funding or invoice
+    /// state.
+    ///
+    /// # Errors
+    /// * `InvoiceNotFound` — no such invoice.
+    ///
+    /// Access: Anyone
+    pub fn get_funding_allocation(
+        env: Env,
+        invoice_id: u64,
+    ) -> Result<invoice::FundingAllocationSummary, ContractError> {
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+        let funders = get_invoice_funders(&env, invoice_id);
+
+        // Issue #1362: the contract's canonical lead-LP tie rule — see
+        // `nft.rs`'s `sync_nft_state`, which this mirrors exactly (strictly
+        // greatest contribution wins; `>` not `>=`, so a later equal amount
+        // never displaces an earlier funder).
+        let lead_lp = if funders.is_empty() {
+            None
+        } else {
+            let mut lead = funders.get(0).unwrap().0;
+            let mut max_amt = funders.get(0).unwrap().1;
+            for i in 1..funders.len() {
+                let (addr, amt) = funders.get(i).unwrap();
+                if amt > max_amt {
+                    max_amt = amt;
+                    lead = addr;
+                }
+            }
+            Some(lead)
+        };
+
+        let truncated = funders.len() > invoice::MAX_FUNDING_ALLOCATION_ENTRIES;
+        let visible_count = funders.len().min(invoice::MAX_FUNDING_ALLOCATION_ENTRIES);
+        let mut contributions = Vec::new(&env);
+        for i in 0..visible_count {
+            contributions.push_back(funders.get(i).unwrap());
+        }
+
+        Ok(invoice::FundingAllocationSummary {
+            invoice_id,
+            total_funded: invoice.amount_funded,
+            remaining_to_fund: invoice.amount.saturating_sub(invoice.amount_funded),
+            contributions,
+            lead_lp,
+            truncated,
+        })
+    }
+
+    // ------------------------------------------------------------
     // transfer_invoice
     // ------------------------------------------------------------
     /// Access: Submitter only
@@ -3357,6 +3458,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                         &funder_addr,
                         refund,
                         invoice_id,
+                        token_safety::PayoutReason::CancellationRefund,
                     )?;
                 }
             }
@@ -3552,7 +3654,14 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
             // instead of trapping mid-settlement.
             let admin: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
             // Issue #1072: a frozen fee recipient must not block settlement.
-            token_safety::pay_or_escrow(&env, &invoice.token, &admin, protocol_fee, invoice_id)?;
+            token_safety::pay_or_escrow(
+                &env,
+                &invoice.token,
+                &admin,
+                protocol_fee,
+                invoice_id,
+                token_safety::PayoutReason::SettlementFeePayout,
+            )?;
         }
 
         let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
@@ -3607,6 +3716,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                 &funder_addr,
                 funder_share,
                 invoice_id,
+                token_safety::PayoutReason::SettlementPayout,
             )?;
         }
 
@@ -3766,7 +3876,14 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                 .unwrap_or(0)
                 / 10_000;
             let refund = fund_amt.saturating_sub(fund_discount);
-            token_safety::pay_or_escrow(&env, &invoice.token, &funder_addr, refund, invoice_id)?;
+            token_safety::pay_or_escrow(
+                &env,
+                &invoice.token,
+                &funder_addr,
+                refund,
+                invoice_id,
+                token_safety::PayoutReason::DefaultRefund,
+            )?;
             total_refunded = total_refunded.saturating_add(refund);
         }
 
@@ -4141,6 +4258,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                             &funder_addr,
                             refund,
                             invoice_id,
+                            token_safety::PayoutReason::DisputeRefund,
                         )?;
                     }
                 }
@@ -4154,6 +4272,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                         &invoice.payer,
                         refund_amount,
                         invoice_id,
+                        token_safety::PayoutReason::DisputeRefund,
                     )?;
 
                     env.events().publish(
@@ -4976,3 +5095,9 @@ mod tests_tie_breaking;
 mod tests_custody_accounting;
 // Issue #1161: privileged-control (authority matrix) regression suite
 mod tests_authority_matrix;
+// Issue #1362: funding allocation summary regression suite
+mod tests_funding_allocation;
+// Issue #1364: pending refund liability breakdown regression suite
+mod tests_pending_refund_breakdown;
+// Issues #1365/#1366: verified-price provenance and per-source health
+mod tests_oracle_price_diagnostics;

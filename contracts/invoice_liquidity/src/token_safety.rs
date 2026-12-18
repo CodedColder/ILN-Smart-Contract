@@ -21,12 +21,49 @@
 use soroban_sdk::{
     contracttype,
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, Symbol,
+    Address, Env, Symbol, Vec,
 };
 
 use crate::errors::ContractError;
 use crate::events::{PayoutEscrowed, PendingPayoutClaimed};
 use crate::storage::DataKey;
+
+/// Issue #1364: why a given escrowed payout exists. Threaded through every
+/// `pay_or_escrow` call site so the existing `(recipient, token)` aggregate
+/// (`PendingPayout`/`PendingPayoutTotal`, unchanged) can be broken down by
+/// reason without replacing it. A plain `#[contracttype]` enum, not
+/// `#[contracterror]` — no discriminant-stability requirement, same as
+/// `oracle_registry::OracleFeedType`, which this mirrors.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayoutReason {
+    /// `cancel_invoice`: a partially-funded invoice's funders are refunded
+    /// when the freelancer cancels before full funding.
+    CancellationRefund,
+    /// `mark_paid`: the protocol fee owed to the fee recipient on a
+    /// completed settlement.
+    SettlementFeePayout,
+    /// `mark_paid`: a funder's proportional share of a completed
+    /// settlement's distribution.
+    SettlementPayout,
+    /// `claim_default`: a funder's refund on a confirmed default.
+    DefaultRefund,
+    /// `resolve_dispute` (upheld): a funder's or the payer's refund when a
+    /// dispute is resolved in the payer's favor.
+    DisputeRefund,
+}
+
+/// Issue #1364: every variant, in a fixed order — used to walk the small,
+/// bounded reason space (never more than this many buckets per recipient
+/// per token) both for the breakdown view and for clearing every bucket on
+/// a full claim.
+const ALL_PAYOUT_REASONS: [PayoutReason; 5] = [
+    PayoutReason::CancellationRefund,
+    PayoutReason::SettlementFeePayout,
+    PayoutReason::SettlementPayout,
+    PayoutReason::DefaultRefund,
+    PayoutReason::DisputeRefund,
+];
 
 // ----------------------------------------------------------------
 // DECIMAL-NORMALIZATION INVARIANTS (Issue #1177)
@@ -291,6 +328,66 @@ pub fn transfer_out_strict(
     Ok(())
 }
 
+/// Issue #1364: pending payout owed to `(recipient, token)` tagged with
+/// `reason`, a slice of the same recipient/token's aggregate `PendingPayout`
+/// total broken down by why it is owed.
+pub fn pending_payout_by_reason(
+    env: &Env,
+    recipient: &Address,
+    token: &Address,
+    reason: PayoutReason,
+) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PendingPayoutByReason(
+            recipient.clone(),
+            token.clone(),
+            reason,
+        ))
+        .unwrap_or(0)
+}
+
+fn set_pending_by_reason(
+    env: &Env,
+    recipient: &Address,
+    token: &Address,
+    reason: PayoutReason,
+    amount: i128,
+) {
+    let key = DataKey::PendingPayoutByReason(recipient.clone(), token.clone(), reason);
+    let store = env.storage().persistent();
+    if amount > 0 {
+        store.set(&key, &amount);
+        store.extend_ttl(
+            &key,
+            PENDING_PAYOUT_TTL_THRESHOLD,
+            PENDING_PAYOUT_TTL_EXTEND_TO,
+        );
+    } else {
+        store.remove(&key);
+    }
+}
+
+/// Issue #1364: every reason with a nonzero pending amount for
+/// `(recipient, token)`, in a fixed reason order. Sums to
+/// `pending_payout(recipient, token)` exactly. Bounded: at most
+/// `ALL_PAYOUT_REASONS.len()` entries, since that is the entire reason
+/// space. Never mutates storage.
+pub fn pending_payout_breakdown(
+    env: &Env,
+    recipient: &Address,
+    token: &Address,
+) -> Vec<(PayoutReason, i128)> {
+    let mut breakdown = Vec::new(env);
+    for reason in ALL_PAYOUT_REASONS {
+        let amount = pending_payout_by_reason(env, recipient, token, reason);
+        if amount > 0 {
+            breakdown.push_back((reason, amount));
+        }
+    }
+    breakdown
+}
+
 /// Pay a third-party recipient, escrowing instead of failing when their
 /// trustline is frozen so they cannot block other parties' settlement.
 /// Returns `true` if transferred, `false` if escrowed.
@@ -300,6 +397,7 @@ pub fn pay_or_escrow(
     to: &Address,
     amount: i128,
     invoice_id: u64,
+    reason: PayoutReason,
 ) -> Result<bool, ContractError> {
     if amount <= 0 {
         return Ok(true);
@@ -320,6 +418,14 @@ pub fn pay_or_escrow(
         .checked_add(amount)
         .ok_or(ContractError::ArithmeticOverflow)?;
     set_pending(env, to, token, owed, new_total);
+
+    // Issue #1364: the reason-tagged breakdown is purely additive on top of
+    // the aggregate above — it never changes what `claim_pending_payout`
+    // pays out, only how it's explained.
+    let owed_for_reason = pending_payout_by_reason(env, to, token, reason)
+        .checked_add(amount)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    set_pending_by_reason(env, to, token, reason, owed_for_reason);
 
     env.events().publish(
         (
@@ -357,6 +463,12 @@ pub fn claim_pending(
     ensure_spendable(env, &client, amount, total.saturating_sub(amount))?;
 
     set_pending(env, recipient, token, 0, total.saturating_sub(amount));
+    // Issue #1364: a claim always releases the whole aggregate at once (no
+    // partial claim exists), so every reason bucket for this pair clears
+    // together -- there's no way for one reason's funds to outlive another's.
+    for reason in ALL_PAYOUT_REASONS {
+        set_pending_by_reason(env, recipient, token, reason, 0);
+    }
     client.transfer(&env.current_contract_address(), recipient, &amount);
 
     env.events().publish(

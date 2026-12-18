@@ -1890,6 +1890,283 @@ fn deviation_bps(price: i128, reference: i128) -> u32 {
     bps.clamp(0, u32::MAX as i128) as u32
 }
 
+/// Issue #1365: whether an accepted price came from the TWAP windowed
+/// average, was the sole (unchecked) registered source, or was the median
+/// of two-or-more cross-validated sources.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceSelectionMode {
+    Twap,
+    DirectSingleSource,
+    DirectMedian,
+}
+
+/// Issue #1366: a registered price source's outcome for one
+/// `get_verified_price`-equivalent computation.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceSourceStatus {
+    /// Queried successfully and its price was used as one of the accepted
+    /// median's inputs (not rejected as a deviation outlier).
+    Reachable,
+    /// The feed+token health/circuit gate rejected the whole read (open
+    /// circuit or a stale recorded snapshot) before any source was
+    /// individually queried — every registered source gets this status in
+    /// that case, since none of them were actually queried this call.
+    Stale,
+    /// Queried, but returned nothing usable. `query_price` degrades an
+    /// unreachable contract, a trap, and an undecodable response to the
+    /// same `None` uniformly, so this status intentionally covers all
+    /// three — they cannot be told apart with the data available.
+    Invalid,
+    /// Successfully queried, but deviated from the accepted median by more
+    /// than the configured threshold and was excluded from it.
+    Excluded,
+}
+
+/// Issue #1366: one registered source's diagnostic for a single
+/// computation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriceSourceDiagnostic {
+    pub source: Address,
+    pub status: PriceSourceStatus,
+    /// The price this source reported, when one was obtained
+    /// (`Reachable`/`Excluded`). `None` for `Stale`/`Invalid`.
+    pub reported_price: Option<i128>,
+}
+
+/// Issue #1365: a versioned, additive companion to `get_verified_price`
+/// that also reports how the returned price was produced.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedPriceProvenance {
+    pub price: i128,
+    pub mode: PriceSelectionMode,
+    /// Source oracle addresses whose observations are the inputs to
+    /// `price` (empty for `Twap`, which has no per-source attribution —
+    /// documented, not a gap: the accumulator in `crate::twap` does not
+    /// retain which source(s) fed each windowed sample).
+    pub contributing_sources: soroban_sdk::Vec<Address>,
+    /// Source oracle addresses that were queried but excluded as deviation
+    /// outliers. Always empty for `Twap`/`DirectSingleSource`.
+    pub rejected_sources: soroban_sdk::Vec<Address>,
+    pub observation_timestamp: u64,
+    pub observation_ledger: u32,
+    /// The deviation threshold (bps) actually applied, when a cross-source
+    /// deviation check ran (`DirectMedian` only). `None` for `Twap` and
+    /// `DirectSingleSource`, which have nothing to cross-check against.
+    pub max_deviation_bps_applied: Option<u32>,
+}
+
+/// Issue #1366: per-source diagnostic view for `feed_type` + `token`,
+/// companion to the aggregate quorum health added in #1055
+/// (`get_oracle_status`) — that view reports whether the *legacy
+/// single-oracle/Identity-quorum* configuration is healthy; this one
+/// reports the *multi-source Price list* `get_verified_price` actually
+/// draws from, source by source. Never errors — an unregistered,
+/// all-stale, or all-invalid source set still returns a valid (but
+/// `accepted_median: None`) view instead of trapping the query.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OraclePriceSourceHealth {
+    pub feed_type: OracleFeedType,
+    pub token: Address,
+    /// Every currently-registered source for `feed_type`, in registration
+    /// order — `get_price_sources`' own bound applies here too.
+    pub sources: soroban_sdk::Vec<PriceSourceDiagnostic>,
+    /// The median `get_verified_price` would currently accept for this
+    /// feed + token, or `None` if nothing would be accepted (no sources,
+    /// every source `Invalid`, every source `Excluded`, or the feed is
+    /// `Stale`). Does not reflect a `Twap`-sourced price — see `mode`.
+    pub accepted_median: Option<i128>,
+    /// The `Reachable` sources among `sources` — equivalently, the ones
+    /// whose `reported_price` fed `accepted_median`. Always a subset of
+    /// `sources`; never includes a `Stale`/`Invalid`/`Excluded` entry.
+    pub median_inputs: soroban_sdk::Vec<Address>,
+}
+
+/// Issue #1365/#1366: the single computation behind `get_verified_price`,
+/// `get_verified_price_with_provenance`, and
+/// `get_oracle_price_source_health` — every per-source status and the
+/// accepted price (if any) come from this one pass, so none of the three
+/// views can ever disagree about what actually happened for a given call.
+struct PriceComputation {
+    accepted_price: Option<i128>,
+    mode: PriceSelectionMode,
+    source_diagnostics: soroban_sdk::Vec<PriceSourceDiagnostic>,
+    observation_timestamp: u64,
+    observation_ledger: u32,
+    max_deviation_bps_applied: Option<u32>,
+    /// Mirrors `get_verified_price`'s own error outcomes, for the two
+    /// callers that must still propagate them. `get_oracle_price_source_health`
+    /// ignores this and reports `accepted_median: None` instead of erroring.
+    error: Option<ContractError>,
+}
+
+fn compute_verified_price(
+    env: &Env,
+    feed_type: OracleFeedType,
+    token: &Address,
+) -> PriceComputation {
+    let observation_timestamp = env.ledger().timestamp();
+    let observation_ledger = env.ledger().sequence();
+
+    // Issue #860: if the health/circuit gate itself rejects the read, no
+    // source is individually queried this call, so every registered source
+    // is reported `Stale` — the whole group was rejected together.
+    if let Err(e) = require_healthy_price_feed(env, feed_type, token) {
+        let sources = get_price_sources(env.clone(), feed_type);
+        let mut source_diagnostics = soroban_sdk::Vec::new(env);
+        for oracle in sources.iter() {
+            source_diagnostics.push_back(PriceSourceDiagnostic {
+                source: oracle,
+                status: PriceSourceStatus::Stale,
+                reported_price: None,
+            });
+        }
+        return PriceComputation {
+            accepted_price: None,
+            mode: PriceSelectionMode::DirectMedian,
+            source_diagnostics,
+            observation_timestamp,
+            observation_ledger,
+            max_deviation_bps_applied: None,
+            error: Some(e),
+        };
+    }
+
+    // Issue #816: per-feed opt-in — when TWAP is enabled and enough
+    // in-window samples exist, read the windowed average instead of spot.
+    // Falls through to the spot path below while samples backfill.
+    if is_twap_enabled(env, feed_type) {
+        if let Some(avg) = get_twap_price(env, feed_type, token) {
+            return PriceComputation {
+                accepted_price: Some(avg),
+                mode: PriceSelectionMode::Twap,
+                source_diagnostics: soroban_sdk::Vec::new(env),
+                observation_timestamp,
+                observation_ledger,
+                max_deviation_bps_applied: None,
+                error: None,
+            };
+        }
+    }
+
+    let sources = get_price_sources(env.clone(), feed_type);
+    let mut source_diagnostics: soroban_sdk::Vec<PriceSourceDiagnostic> =
+        soroban_sdk::Vec::new(env);
+    let mut prices: soroban_sdk::Vec<i128> = soroban_sdk::Vec::new(env);
+    // Index into `source_diagnostics`/`sources` for each entry in `prices`,
+    // index-aligned — lets the deviation pass below flip the right
+    // diagnostic from `Reachable` to `Excluded` without a second query.
+    let mut priced_diagnostic_indices: soroban_sdk::Vec<u32> = soroban_sdk::Vec::new(env);
+
+    for (i, oracle) in sources.iter().enumerate() {
+        match query_price(env, &oracle, token) {
+            Some(price) => {
+                prices.push_back(price);
+                priced_diagnostic_indices.push_back(i as u32);
+                source_diagnostics.push_back(PriceSourceDiagnostic {
+                    source: oracle,
+                    status: PriceSourceStatus::Reachable,
+                    reported_price: Some(price),
+                });
+            }
+            None => {
+                source_diagnostics.push_back(PriceSourceDiagnostic {
+                    source: oracle,
+                    status: PriceSourceStatus::Invalid,
+                    reported_price: None,
+                });
+            }
+        }
+    }
+
+    if prices.is_empty() {
+        return PriceComputation {
+            accepted_price: None,
+            mode: PriceSelectionMode::DirectMedian,
+            source_diagnostics,
+            observation_timestamp,
+            observation_ledger,
+            max_deviation_bps_applied: None,
+            error: Some(ContractError::NoPriceSource),
+        };
+    }
+    if prices.len() == 1 {
+        // Single source: nothing to cross-check against. Documented,
+        // accepted risk — see this module's header comment.
+        return PriceComputation {
+            accepted_price: Some(prices.get(0).unwrap()),
+            mode: PriceSelectionMode::DirectSingleSource,
+            source_diagnostics,
+            observation_timestamp,
+            observation_ledger,
+            max_deviation_bps_applied: None,
+            error: None,
+        };
+    }
+
+    let overall_median = median(&prices);
+    let max_deviation = get_max_price_deviation_bps(env.clone());
+
+    let mut survivors: soroban_sdk::Vec<i128> = soroban_sdk::Vec::new(env);
+    for i in 0..prices.len() {
+        let price = prices.get(i).unwrap();
+        let diag_index = priced_diagnostic_indices.get(i).unwrap();
+        let oracle = source_diagnostics.get(diag_index).unwrap().source;
+        let dev = deviation_bps(price, overall_median);
+        if dev > max_deviation {
+            env.events().publish(
+                (
+                    soroban_sdk::Symbol::new(env, "price_outlier_rejected"),
+                    feed_type,
+                ),
+                PriceOutlierRejected {
+                    feed_type,
+                    token: token.clone(),
+                    oracle: oracle.clone(),
+                    reported_price: price,
+                    median_price: overall_median,
+                    deviation_bps: dev,
+                },
+            );
+            source_diagnostics.set(
+                diag_index,
+                PriceSourceDiagnostic {
+                    source: oracle,
+                    status: PriceSourceStatus::Excluded,
+                    reported_price: Some(price),
+                },
+            );
+        } else {
+            survivors.push_back(price);
+        }
+    }
+
+    if survivors.is_empty() {
+        return PriceComputation {
+            accepted_price: None,
+            mode: PriceSelectionMode::DirectMedian,
+            source_diagnostics,
+            observation_timestamp,
+            observation_ledger,
+            max_deviation_bps_applied: Some(max_deviation),
+            error: Some(ContractError::AllPriceSourcesRejected),
+        };
+    }
+    PriceComputation {
+        accepted_price: Some(median(&survivors)),
+        mode: PriceSelectionMode::DirectMedian,
+        source_diagnostics,
+        observation_timestamp,
+        observation_ledger,
+        max_deviation_bps_applied: Some(max_deviation),
+        error: None,
+    }
+}
+
 /// Query every registered price source for `feed_type` + `token` and
 /// return a cross-validated price, defending against a single misbehaving
 /// or compromised source reporting a wildly incorrect value.
@@ -1918,66 +2195,73 @@ pub fn get_verified_price(
     feed_type: OracleFeedType,
     token: Address,
 ) -> Result<i128, ContractError> {
-    require_healthy_price_feed(&env, feed_type, &token)?;
-    // Issue #816: per-feed opt-in — when TWAP is enabled and enough
-    // in-window samples exist, read the windowed average instead of spot.
-    // Falls through to the spot path below while samples backfill.
-    if is_twap_enabled(&env, feed_type) {
-        if let Some(avg) = get_twap_price(&env, feed_type, &token) {
-            return Ok(avg);
+    let computation = compute_verified_price(&env, feed_type, &token);
+    match computation.error {
+        Some(e) => Err(e),
+        None => Ok(computation
+            .accepted_price
+            .expect("compute_verified_price: no error implies an accepted price")),
+    }
+}
+
+/// Issue #1365: `get_verified_price`, plus provenance for the returned
+/// price — see `VerifiedPriceProvenance`. Returns the exact same price and
+/// errors as `get_verified_price` for the same inputs (both are views over
+/// `compute_verified_price`'s single pass); this never bypasses
+/// verification, since it performs the identical gated computation rather
+/// than a separate, potentially-later read.
+pub fn get_verified_price_with_provenance(
+    env: Env,
+    feed_type: OracleFeedType,
+    token: Address,
+) -> Result<VerifiedPriceProvenance, ContractError> {
+    let computation = compute_verified_price(&env, feed_type, &token);
+    if let Some(e) = computation.error {
+        return Err(e);
+    }
+    let mut contributing_sources = soroban_sdk::Vec::new(&env);
+    let mut rejected_sources = soroban_sdk::Vec::new(&env);
+    for diag in computation.source_diagnostics.iter() {
+        match diag.status {
+            PriceSourceStatus::Reachable => contributing_sources.push_back(diag.source),
+            PriceSourceStatus::Excluded => rejected_sources.push_back(diag.source),
+            PriceSourceStatus::Stale | PriceSourceStatus::Invalid => {}
         }
     }
-    let sources = get_price_sources(env.clone(), feed_type);
-    let mut prices: soroban_sdk::Vec<i128> = soroban_sdk::Vec::new(&env);
-    let mut priced_sources: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
-    for oracle in sources.iter() {
-        if let Some(price) = query_price(&env, &oracle, &token) {
-            prices.push_back(price);
-            priced_sources.push_back(oracle);
+    Ok(VerifiedPriceProvenance {
+        price: computation
+            .accepted_price
+            .expect("compute_verified_price: no error implies an accepted price"),
+        mode: computation.mode,
+        contributing_sources,
+        rejected_sources,
+        observation_timestamp: computation.observation_timestamp,
+        observation_ledger: computation.observation_ledger,
+        max_deviation_bps_applied: computation.max_deviation_bps_applied,
+    })
+}
+
+/// Issue #1366: per-source diagnostic for `feed_type` + `token` — see
+/// `OraclePriceSourceHealth`. Never errors.
+pub fn get_oracle_price_source_health(
+    env: Env,
+    feed_type: OracleFeedType,
+    token: Address,
+) -> OraclePriceSourceHealth {
+    let computation = compute_verified_price(&env, feed_type, &token);
+    let mut median_inputs = soroban_sdk::Vec::new(&env);
+    for diag in computation.source_diagnostics.iter() {
+        if diag.status == PriceSourceStatus::Reachable {
+            median_inputs.push_back(diag.source.clone());
         }
     }
-
-    if prices.is_empty() {
-        return Err(ContractError::NoPriceSource);
+    OraclePriceSourceHealth {
+        feed_type,
+        token,
+        sources: computation.source_diagnostics,
+        accepted_median: computation.accepted_price,
+        median_inputs,
     }
-    if prices.len() == 1 {
-        // Single source: nothing to cross-check against. Documented,
-        // accepted risk — see this module's header comment.
-        return Ok(prices.get(0).unwrap());
-    }
-
-    let overall_median = median(&prices);
-    let max_deviation = get_max_price_deviation_bps(env.clone());
-
-    let mut survivors: soroban_sdk::Vec<i128> = soroban_sdk::Vec::new(&env);
-    for i in 0..prices.len() {
-        let price = prices.get(i).unwrap();
-        let oracle = priced_sources.get(i).unwrap();
-        let dev = deviation_bps(price, overall_median);
-        if dev > max_deviation {
-            env.events().publish(
-                (
-                    soroban_sdk::Symbol::new(&env, "price_outlier_rejected"),
-                    feed_type,
-                ),
-                PriceOutlierRejected {
-                    feed_type,
-                    token: token.clone(),
-                    oracle,
-                    reported_price: price,
-                    median_price: overall_median,
-                    deviation_bps: dev,
-                },
-            );
-        } else {
-            survivors.push_back(price);
-        }
-    }
-
-    if survivors.is_empty() {
-        return Err(ContractError::AllPriceSourcesRejected);
-    }
-    Ok(median(&survivors))
 }
 
 // ── TWAP opt-in per feed (Issues #815/#816/#817) ─────────────────────────
