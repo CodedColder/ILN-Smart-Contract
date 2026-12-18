@@ -3480,3 +3480,6 @@ mod tests_benchmarks;
 mod tests_differential;
 #[cfg(test)]
 mod tests_proof_obligations;
+// Issue #1375: fuzz governance list filters with extreme proposal identifiers
+#[cfg(test)]
+mod tests_list_proposals_fuzz;
