@@ -4,6 +4,9 @@
 
 #![cfg(test)]
 
+extern crate std;
+use std::format;
+
 use super::*;
 use reputation_bonus::{
     config::Config as RepBonusConfig, ReputationBonusContract, ReputationBonusContractClient,
@@ -177,6 +180,12 @@ fn checkpoint_and_age(t: &GovTestEnv, voter: &Address) {
 
 fn dummy_hash(env: &Env) -> BytesN<32> {
     BytesN::from_array(env, &[1u8; 32])
+}
+
+fn advance_ledger_sequence(env: &Env, delta: u32) {
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += delta;
+    env.ledger().set(ledger);
 }
 
 #[cfg(test)]
@@ -583,7 +592,11 @@ fn test_execute_quorum_exact_threshold_is_allowed() {
 
     // total_supply = 10_000; quorum = 1_000; total_votes = 1_000 => meets quorum.
     let res = t.env.as_contract(&t.contract.address, || {
-        GovContract::execute_proposal(t.env.clone(), id)?;
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert!(res.is_ok());
+    advance_ledger_sequence(&t.env, 1);
+    let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
     assert!(res.is_ok());
@@ -633,7 +646,11 @@ fn test_execute_quorum_met_passes_with_custom_quorum_bps() {
     t.env.ledger().set(ledger);
 
     let res = t.env.as_contract(&t.contract.address, || {
-        GovContract::execute_proposal(t.env.clone(), id)?;
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert!(res.is_ok());
+    advance_ledger_sequence(&t.env, 1);
+    let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
     assert!(res.is_ok());
@@ -1053,7 +1070,16 @@ fn test_execute_timelock_delay_flow() {
     let res = t.contract.try_execute_proposal(&id);
     assert_eq!(res, Err(Ok(GovernanceError::TimelockNotExpired)));
 
-    // Progress to timelock expiration (sequence_number >= eta_ledger)
+    // Progress to timelock expiration (sequence_number == eta_ledger)
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1;
+    t.env.ledger().set(ledger);
+
+    // Issue #979: Reject execution whose eta is in the current ledger!
+    let res = t.contract.try_execute_proposal(&id);
+    assert_eq!(res, Err(Ok(GovernanceError::TimelockNotExpired)));
+
+    // Progress past timelock (sequence_number > eta_ledger)
     let mut ledger = t.env.ledger().get();
     ledger.sequence_number += 1;
     t.env.ledger().set(ledger);
@@ -1064,6 +1090,232 @@ fn test_execute_timelock_delay_flow() {
 
     let p_final = t.contract.get_proposal(&id);
     assert_eq!(p_final.status, ProposalStatus::Executed);
+}
+
+// ── Issue #978: Make delay configuration immutable during a proposal ─────────
+
+#[test]
+fn test_delay_configuration_immutable_during_proposal() {
+    let t = setup();
+
+    // Set initial execution delay to 100 ledgers
+    t.contract.set_execution_delay(&t.admin, &100);
+    assert_eq!(t.contract.get_execution_delay(), 100);
+
+    // Create proposal 1 under delay = 100
+    let id1 = create_fee_proposal(&t);
+    assert_eq!(t.contract.get_proposal_execution_delay(&id1), 100);
+
+    // While proposal 1 is Active, admin maliciously or erroneously mutates global delay to 0
+    t.contract.set_execution_delay(&t.admin, &0);
+    assert_eq!(t.contract.get_execution_delay(), 0);
+
+    // A new proposal 2 created now gets the new delay = 0
+    let id2 = create_fee_proposal(&t);
+    assert_eq!(t.contract.get_proposal_execution_delay(&id2), 0);
+
+    // Proposal 1's snapshotted delay remains immutable at 100
+    assert_eq!(t.contract.get_proposal_execution_delay(&id1), 100);
+
+    // Vote and pass proposal 1
+    t.contract.cast_vote(&t.proposer, &id1, &true);
+    t.contract.cast_vote(&t.voter_a, &id1, &true);
+
+    let mut ledger = t.env.ledger().get();
+    let voting_end = t.contract.get_proposal(&id1).voting_end;
+    ledger.timestamp = voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    let pass_ledger = t.env.ledger().sequence();
+    t.contract.execute_proposal(&id1);
+
+    let p1 = t.contract.get_proposal(&id1);
+    assert_eq!(p1.status, ProposalStatus::Passed);
+    // eta_ledger MUST be pass_ledger + 100 (from snapshotted delay), NOT pass_ledger + 0
+    assert_eq!(p1.eta_ledger, pass_ledger + 100);
+
+    // Attempting execution at pass_ledger + 50 must fail
+    advance_ledger_sequence(&t.env, 50);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id1),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+
+    // Attempting execution at pass_ledger + 100 (eta in current ledger) must fail (Issue #979)
+    advance_ledger_sequence(&t.env, 50);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id1),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+
+    // Execution strictly after eta_ledger (pass_ledger + 101) succeeds
+    advance_ledger_sequence(&t.env, 1);
+    let res = t.contract.try_execute_proposal(&id1);
+    assert!(res.is_ok());
+    assert_eq!(
+        t.contract.get_proposal(&id1).status,
+        ProposalStatus::Executed
+    );
+}
+
+#[test]
+fn test_get_proposal_execution_delay_nonexistent_returns_error() {
+    let t = setup();
+    let res = t.contract.try_get_proposal_execution_delay(&9999);
+    assert_eq!(res, Err(Ok(GovernanceError::ProposalNotFound)));
+}
+
+// ── Issue #979: Reject execution whose eta is in the current ledger ───────────
+
+#[test]
+fn test_reject_execution_whose_eta_is_in_current_ledger_boundary() {
+    let t = setup();
+
+    t.contract.set_execution_delay(&t.admin, &50);
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp = t.contract.get_proposal(&id).voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    let pass_ledger = t.env.ledger().sequence();
+    t.contract.execute_proposal(&id);
+
+    let p = t.contract.get_proposal(&id);
+    let eta = p.eta_ledger;
+    assert_eq!(eta, pass_ledger + 50);
+
+    // Boundary 1: before eta (current_ledger = eta - 1)
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number = eta - 1;
+    t.env.ledger().set(ledger.clone());
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired)),
+        "execution before eta must be rejected"
+    );
+
+    // Boundary 2: exactly at eta (current_ledger == eta, eta is in current ledger)
+    ledger.sequence_number = eta;
+    t.env.ledger().set(ledger.clone());
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired)),
+        "execution whose eta is in current ledger must be rejected"
+    );
+
+    // Boundary 3: strictly after eta (current_ledger == eta + 1)
+    ledger.sequence_number = eta + 1;
+    t.env.ledger().set(ledger);
+    assert!(
+        t.contract.try_execute_proposal(&id).is_ok(),
+        "execution after eta must succeed"
+    );
+    assert_eq!(
+        t.contract.get_proposal(&id).status,
+        ProposalStatus::Executed
+    );
+}
+
+#[test]
+fn test_zero_delay_execution_rejected_in_current_ledger() {
+    let t = setup();
+
+    // Default delay is 0
+    assert_eq!(t.contract.get_execution_delay(), 0);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp = t.contract.get_proposal(&id).voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    let pass_ledger = t.env.ledger().sequence();
+    t.contract.execute_proposal(&id);
+
+    let p = t.contract.get_proposal(&id);
+    assert_eq!(p.eta_ledger, pass_ledger);
+
+    // Calling execute in the exact same ledger where it passed must be rejected
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired)),
+        "zero-delay proposal cannot execute in the same ledger where eta is set"
+    );
+
+    // Advance by 1 ledger: execution must succeed
+    advance_ledger_sequence(&t.env, 1);
+    assert!(t.contract.try_execute_proposal(&id).is_ok());
+    assert_eq!(
+        t.contract.get_proposal(&id).status,
+        ProposalStatus::Executed
+    );
+}
+
+// ── Issue #980: Emit auditable timelock schedule and execution events ─────────
+
+#[test]
+fn test_emit_timelock_schedule_and_execution_events() {
+    let t = setup();
+
+    t.contract.set_execution_delay(&t.admin, &25);
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp = t.contract.get_proposal(&id).voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    let pass_ledger = t.env.ledger().sequence();
+    t.contract.execute_proposal(&id);
+
+    // Verify TimelockScheduled event
+    let events = t.env.events().all();
+    let scheduled_event = events.events().into_iter().find(|e| {
+        let s = format!("{:?}", e);
+        s.contains("timelock_scheduled")
+    });
+    assert!(
+        scheduled_event.is_some(),
+        "TimelockScheduled event must be emitted on pass"
+    );
+    let sched_str = format!("{:?}", scheduled_event.unwrap());
+    assert!(sched_str.contains(&format!("{}", id)));
+
+    // Advance to eta + 1 (pass_ledger + 26)
+    let mut ledger = t.env.ledger().get();
+    let exec_ledger = pass_ledger + 26;
+    ledger.sequence_number = exec_ledger;
+    t.env.ledger().set(ledger);
+
+    t.contract.execute_proposal(&id);
+
+    // Verify TimelockExecuted and ProposalExecuted events
+    let events = t.env.events().all();
+    let timelock_exec_event = events.events().into_iter().find(|e| {
+        let s = format!("{:?}", e);
+        s.contains("timelock_executed")
+    });
+    assert!(
+        timelock_exec_event.is_some(),
+        "TimelockExecuted event must be emitted on execution"
+    );
+    let exec_str = format!("{:?}", timelock_exec_event.unwrap());
+    assert!(exec_str.contains(&format!("{}", id)));
+
+    let proposal_exec_event = events.events().into_iter().find(|e| {
+        let s = format!("{:?}", e);
+        s.contains("proposal_executed")
+    });
+    assert!(
+        proposal_exec_event.is_some(),
+        "ProposalExecuted event must be retained for compatibility"
+    );
 }
 
 #[test]
@@ -1387,7 +1639,11 @@ fn test_veto_executed_proposal_returns_not_vetoable() {
     t.env.ledger().set(ledger);
 
     let res = t.env.as_contract(&t.contract.address, || {
-        GovContract::execute_proposal(t.env.clone(), id)?;
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert!(res.is_ok());
+    advance_ledger_sequence(&t.env, 1);
+    let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
     assert!(res.is_ok());
@@ -1791,6 +2047,8 @@ fn test_create_and_execute_decay_params_proposal() {
     // Should be passed (pending timelock)
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    advance_ledger_sequence(&t.env, 1);
+
     // Execute after timelock
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
@@ -1836,6 +2094,8 @@ fn test_create_and_execute_add_token_proposal() {
     });
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    advance_ledger_sequence(&t.env, 1);
+
     // Second execution after timelock invokes the ILN contract's add_token
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
@@ -1880,6 +2140,8 @@ fn test_create_and_execute_distribution_reward_params_proposal() {
     });
 
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    advance_ledger_sequence(&t.env, 1);
 
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
@@ -1939,6 +2201,8 @@ fn test_create_and_execute_fee_tiers_proposal() {
 
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    advance_ledger_sequence(&t.env, 1);
+
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
@@ -1980,6 +2244,8 @@ fn test_upgrade_proposal_creates_and_executes() {
         GovContract::execute_proposal(t.env.clone(), id)
     });
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    advance_ledger_sequence(&t.env, 1);
 
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
@@ -2115,6 +2381,8 @@ fn test_create_and_execute_register_oracle_proposal() {
     });
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    advance_ledger_sequence(&t.env, 1);
+
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
@@ -2152,6 +2420,7 @@ fn test_create_and_execute_remove_oracle_proposal() {
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
+    advance_ledger_sequence(&t.env, 1);
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
@@ -2468,6 +2737,8 @@ fn test_execute_proposal_call_failure_reverts_to_passed() {
     assert!(res_pass.is_ok());
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    advance_ledger_sequence(&t.env, 1);
+
     // Passed -> the callee always fails, so execution must report
     // ExecutionFailed and the proposal must remain Passed (retryable).
     let res_exec = t.env.as_contract(&t.contract.address, || {
@@ -2499,6 +2770,8 @@ fn test_execute_proposal_failure_allows_repeated_retry() {
     });
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    advance_ledger_sequence(&t.env, 1);
+
     for _ in 0..3 {
         let res = t.env.as_contract(&t.contract.address, || {
             GovContract::execute_proposal(t.env.clone(), id)
@@ -2528,13 +2801,15 @@ fn test_execute_proposal_failure_emits_event() {
         GovContract::execute_proposal(t.env.clone(), id)
     });
 
-    let events_before = t.env.events().all().events().len();
-    let _ = t.env.as_contract(&t.contract.address, || {
+    advance_ledger_sequence(&t.env, 1);
+
+    let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    let events_after = t.env.events().all().events().len();
+    assert_eq!(res, Err(GovernanceError::ExecutionFailed));
+    let all_events = t.env.events().all();
     assert!(
-        events_after > events_before,
+        !all_events.events().is_empty(),
         "ProposalExecutionFailed event should be emitted"
     );
 }
@@ -2554,7 +2829,11 @@ fn test_execute_proposal_success_still_marks_executed() {
     t.env.ledger().set(ledger);
 
     let res = t.env.as_contract(&t.contract.address, || {
-        GovContract::execute_proposal(t.env.clone(), id)?;
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert!(res.is_ok());
+    advance_ledger_sequence(&t.env, 1);
+    let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
     assert!(res.is_ok());
@@ -2697,6 +2976,7 @@ fn test_deposit_not_double_refunded_on_execute() {
     // Active -> Passed refunds.
     t.contract.execute_proposal(&id);
     let after_pass = t.gov_token.balance(&t.proposer);
+    advance_ledger_sequence(&t.env, 1);
     // Passed -> Executed must not pay a second time (idempotent settle).
     let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)

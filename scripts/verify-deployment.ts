@@ -77,15 +77,7 @@ const SUMMARY_FILE =
   process.env.SUMMARY_FILE ||
   (NETWORK === "mainnet" ? "deploy-summary-mainnet.json" : "deploy-summary.json");
 
-// Local WASM artifacts, used for the on-chain WASM hash match check. Kept in
-// sync with the CONTRACTS map in scripts/deploy.ts.
-const LOCAL_WASM_PATHS: Record<string, string> = {
-  invoice_liquidity: "target/wasm32v1-none/release/invoice_liquidity.wasm",
-  iln_governance: "target/wasm32v1-none/release/iln_governance.wasm",
-  iln_distribution: "target/wasm32v1-none/release/iln_distribution.wasm",
-  reputation_bonus: "target/wasm32v1-none/release/reputation_bonus.wasm",
-  insurance_pool: "target/wasm32v1-none/release/insurance_pool.wasm",
-};
+import { artifacts as LOCAL_WASM_PATHS, dependencyGraph, printGraph } from "./deployment";
 
 interface ContractInfo {
   name: string;
@@ -252,42 +244,14 @@ function checkWasmHashMatch(
   return { name: "wasm_hash_match", passed: true };
 }
 
-function loadContractIds(): ContractInfo[] {
-  const envPath = resolve(ENV_FILE);
-  if (!existsSync(envPath)) {
-    const ids: ContractInfo[] = [];
-    const envVarMap: Record<string, { varName: string; stats: boolean }> = {
-      invoice_liquidity: { varName: "INVOICE_LIQUIDITY_ID", stats: true },
-      iln_governance: { varName: "ILN_GOVERNANCE_ID", stats: false },
-      iln_distribution: { varName: "ILN_DISTRIBUTION_ID", stats: false },
-      reputation_bonus: { varName: "REPUTATION_BONUS_ID", stats: false },
-      insurance_pool: { varName: "INSURANCE_POOL_ID", stats: false },
-    };
-    for (const [name, cfg] of Object.entries(envVarMap)) {
-      const id = process.env[cfg.varName];
-      if (id) ids.push({ name, id, hasContractStats: cfg.stats });
-    }
-    if (ids.length === 0) {
-      console.error("No contract IDs found. Set INVOICE_LIQUIDITY_ID, ILN_GOVERNANCE_ID, etc.");
-      process.exit(1);
-    }
-    return ids;
+function deploymentSettings() {
+  if (!existsSync(ENV_FILE)) return process.env;
+  const settings: Record<string, string> = {};
+  for (const line of readFileSync(ENV_FILE, "utf8").split(/\r?\n/)) {
+    const match = /^([A-Z_]+)=(.*)$/.exec(line);
+    if (match) settings[match[1]] = match[2];
   }
-
-  const content = readFileSync(envPath, "utf-8");
-  const ids: ContractInfo[] = [];
-  const lines = content.split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const [key, value] = trimmed.split("=");
-    if (key === "INVOICE_LIQUIDITY_ID") ids.push({ name: "invoice_liquidity", id: value, hasContractStats: true });
-    else if (key === "ILN_GOVERNANCE_ID") ids.push({ name: "iln_governance", id: value, hasContractStats: false });
-    else if (key === "ILN_DISTRIBUTION_ID") ids.push({ name: "iln_distribution", id: value, hasContractStats: false });
-    else if (key === "REPUTATION_BONUS_ID") ids.push({ name: "reputation_bonus", id: value, hasContractStats: false });
-    else if (key === "INSURANCE_POOL_ID") ids.push({ name: "insurance_pool", id: value, hasContractStats: false });
-  }
-  return ids;
+  return settings;
 }
 
 function bigintToI128ScVal(value: bigint): xdr.ScVal {
@@ -576,6 +540,7 @@ async function main() {
       const sim = await simulateViewFunction(server, contract.id, "get_version");
       if (sim.result?.retval) {
         const version = scValToNative(sim.result.retval);
+        versions[contract.name] = String(version);
         console.log(`  PASS  get_version  => ${version}`);
         tests.push({ name: "get_version", passed: true });
       } else {
@@ -752,6 +717,7 @@ async function main() {
   }
 
   const report = {
+    dependencies,
     network: NETWORK,
     sorobanRpcUrl: new URL(SOROBAN_RPC_URL).origin,
     timestamp: new Date().toISOString(),
@@ -764,7 +730,7 @@ async function main() {
   writeFileSync(resolve(reportFile), JSON.stringify(report, null, 2) + "\n");
   console.log(`\nVerification report written to ${reportFile}`);
 
-  if (totalFailed > 0) process.exit(1);
+  if (!report.allPassed) process.exit(1);
 }
 
 const isDirectRun =

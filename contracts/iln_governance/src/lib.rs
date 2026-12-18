@@ -416,6 +416,24 @@ pub struct VotesUndelegated {
     pub delegator: Address,
 }
 
+/// Issue #980: emitted when a passed proposal is scheduled into the timelock.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelockScheduled {
+    pub proposal_id: u64,
+    pub eta_ledger: u32,
+    pub execution_delay: u32,
+}
+
+/// Issue #980: emitted when a timelocked proposal is executed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelockExecuted {
+    pub proposal_id: u64,
+    pub eta_ledger: u32,
+    pub execution_ledger: u32,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProposalExecuted {
@@ -2555,6 +2573,16 @@ pub fn set_execution_delay(
             // Issue #814: executed — ensure refund (no-op if already
             // refunded at Passed time; covers zero-deposit proposals).
             Self::refund_proposal_deposit(&env, proposal_id, &proposal.proposer)?;
+
+            // Issue #980: emit auditable timelock execution event.
+            env.events().publish(
+                (Symbol::new(&env, "timelock_executed"), proposal_id),
+                TimelockExecuted {
+                    proposal_id,
+                    eta_ledger: proposal.eta_ledger,
+                    execution_ledger: current_ledger,
+                },
+            );
 
             env.events().publish(
                 (Symbol::new(&env, "proposal_executed"), proposal_id),

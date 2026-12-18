@@ -28,9 +28,11 @@ The `GovContract` (`contracts/iln_governance`) orchestrates voting; when a
 proposal passes it cross-contract-calls the `InvoiceLiquidityContract` to apply
 the change atomically.
 
-There is currently **no timelock delay** between a proposal passing and its
-execution.  `execute_proposal` is callable by anyone once the voting period ends
-and quorum/majority criteria are met.
+A **configurable timelock delay** protects the protocol between a proposal passing and its
+execution. When a proposal is created, the current execution delay (in ledgers) is snapshotted
+immutably. When the proposal passes, its execution `eta_ledger` is scheduled. Execution strictly
+requires that the current ledger has advanced past the ETA (`current_ledger > eta_ledger`), preventing
+same-ledger execution. Dedicated `TimelockScheduled` and `TimelockExecuted` events provide auditable tracking.
 
 During the early protocol phase an **admin veto power** exists as an emergency
 brake.  This power is time-limited and can be permanently disabled by a
